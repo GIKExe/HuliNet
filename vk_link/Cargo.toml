@@ -3,4 +3,10 @@ name = "holynet-vk-link"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "holynet_link"
+crate-type = ["cdylib"]
+
 [dependencies]
+vkclient = { version = "6.0.0", default-features = false, features = ["encode_json", "compression_gzip", "compression_zstd", "longpoll"] }
+serde = { version = "1.0.230", features = ["derive"] }
