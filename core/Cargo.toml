@@ -1,5 +1,5 @@
 [package]
-name = "holynet-core"
+name = "hulinet-core"
 version = "0.1.0"
 edition = "2024"
 
@@ -8,7 +8,10 @@ name = "hnet"
 path = "src/main.rs"
 
 [dependencies]
-tun-rs = { version = "2.8.21", features = ["async"] }
-tokio = { version = "1.54.2", features = ["full"] }
+# Загрузчик HoleNet VK Link (holenet_link.dll)
+libloading = "0.9"
 
-stunclient = { version = "0.4.2", features = ["async"] }
+# Зависимости старого STUN/TUN-теста — вернуть при раскомментировании:
+# tun-rs = { version = "2.8.21", features = ["async"] }
+# tokio = { version = "1.54.2", features = ["full"] }
+# stunclient = { version = "0.4.2", features = ["async"] }

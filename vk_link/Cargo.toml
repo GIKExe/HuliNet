@@ -1,12 +1,15 @@
 [package]
-name = "holynet-vk-link"
+name = "hulinet-vk-link"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "holynet_link"
+name = "hnet_link"
 crate-type = ["cdylib"]
 
 [dependencies]
 vkclient = { version = "6.0.0", default-features = false, features = ["encode_json", "compression_gzip", "compression_zstd", "longpoll"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+rand = { version = "0.10.5" }
