@@ -12,6 +12,7 @@
 //       таймаут 60 с;
 //     - перепроверка STUN: адрес сменился → переподать анонс,
 //  6. пришёл ответ от пира → соединение установлено (поддерживаем HELLO);
+//     после соединения можно переписываться: строки из stdin улетают пиру;
 //  7. Ctrl+C или провал punching → подчистка (удалить свой анонс), выход.
 
 use std::{
@@ -24,6 +25,7 @@ use std::{
 
 use libloading::Library;
 use stunclient::StunClient;
+use tokio::io::AsyncBufReadExt;
 use tokio::net::UdpSocket;
 
 /// Имя DLL: ищется строго рядом с .exe.
@@ -53,6 +55,29 @@ const STUN_RECHECK: Duration = Duration::from_secs(60);
 const RECV_ERR_LOG_EVERY: Duration = Duration::from_secs(30);
 /// Пакет рукопожатия: `HNET1|<ник>`.
 const HELLO_PREFIX: &str = "HNET1|";
+/// Максимальная длина текстового сообщения чата (безопасный размер датаграммы).
+const MAX_CHAT_BYTES: usize = 1200;
+
+// ===== Логирование =====
+
+/// Метка времени `[ЧЧ:ММ:СС.ммм]` (локальное время) для строк лога.
+fn ts() -> String {
+	chrono::Local::now().format("%H:%M:%S%.3f").to_string()
+}
+
+/// Лог в stdout: `[время] сообщение`.
+macro_rules! say {
+	($($arg:tt)*) => {
+		println!("[{}] {}", ts(), format!($($arg)*))
+	};
+}
+
+/// Лог в stderr: `[время] сообщение`.
+macro_rules! warn {
+	($($arg:tt)*) => {
+		eprintln!("[{}] {}", ts(), format!($($arg)*))
+	};
+}
 
 // ===== DLL (hnet_link) =====
 
@@ -127,7 +152,7 @@ impl VkLink {
 			match len {
 				n if n > 0 => {
 					if n as usize + 1 > buf.len() {
-						eprintln!("find: сообщение длиннее буфера ({} байт) — текст усечён", n);
+						warn!("find: сообщение длиннее буфера ({} байт) — текст усечён", n);
 					}
 					Ok(Some(text_at(&buf)))
 				}
@@ -216,7 +241,7 @@ fn write_state(ids: &[i64]) {
 	};
 	let content: String = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("\n");
 	if let Err(e) = std::fs::write(path, content) {
-		eprintln!("hnet.state: не удалось записать: {e}");
+		warn!("hnet.state: не удалось записать: {e}");
 	}
 }
 
@@ -274,14 +299,14 @@ async fn external_address(socket: &UdpSocket) -> Result<SocketAddr, String> {
 async fn drop_announce(link: &VkLink, id: i64) -> bool {
 	match link.delete(id).await {
 		Ok(()) => {
-			println!("delete: анонс {id} удалён из чата");
+			say!("delete: анонс {id} удалён из чата");
 			let mut ids = read_state();
 			ids.retain(|x| *x != id);
 			write_state(&ids);
 			true
 		}
 		Err(e) => {
-			eprintln!("delete: анонс {id} не удалён: {e} (id останется в hnet.state)");
+			warn!("delete: анонс {id} не удалён: {e} (id останется в hnet.state)");
 			false
 		}
 	}
@@ -291,7 +316,7 @@ async fn drop_announce(link: &VkLink, id: i64) -> bool {
 async fn announce_and_save(link: &VkLink, nick: &str, addr: SocketAddr) -> Result<i64, String> {
 	let text = announce_text(nick, addr);
 	let id = link.announce(&text).await?;
-	println!("announce: `{text}` → id {id}");
+	say!("announce: `{text}` → id {id}");
 	let mut ids = read_state();
 	ids.push(id);
 	write_state(&ids);
@@ -305,24 +330,24 @@ async fn main() {
 	// CLI: hnet.exe <мой-ник> [цель (по умолчанию: banana)]
 	let mut args = std::env::args().skip(1);
 	let Some(my_nick) = args.next() else {
-		eprintln!("Использование: hnet.exe <мой-ник> [цель (по умолчанию `banana`)]");
+		warn!("Использование: hnet.exe <мой-ник> [цель (по умолчанию `banana`)]");
 		return;
 	};
 	let target = args.next().unwrap_or_else(|| "banana".to_owned());
 
 	for (who, nick) in [("мой-ник", my_nick.as_str()), ("цель", target.as_str())] {
 		if !valid_nick(nick) {
-			eprintln!("некорректный {who}: `{nick}` — без `;`, `-` и пробелов");
+			warn!("некорректный {who}: `{nick}` — без `;`, `-` и пробелов");
 			return;
 		}
 	}
 	if my_nick == target {
-		eprintln!("мой-ник и цель совпадают — искать нечего");
+		warn!("мой-ник и цель совпадают — искать нечего");
 		return;
 	}
 
 	if let Err(e) = run(&my_nick, &target).await {
-		eprintln!("ошибка: {e}");
+		warn!("ошибка: {e}");
 		std::process::exit(1);
 	}
 }
@@ -331,12 +356,12 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 	// 1) DLL: загрузка и инициализация.
 	let (link, _lib) = load_link()?;
 	link.init().await?;
-	println!("init: OK (токен загружен)");
+	say!("init: OK (токен загружен)");
 
 	// 2) Подчищаем висящие анонсы прошлых запусков.
 	let pending = read_state();
 	if !pending.is_empty() {
-		println!("hnet.state: {} висящих анонсов — удаляю", pending.len());
+		say!("hnet.state: {} висящих анонсов — удаляю", pending.len());
 		for id in pending {
 			drop_announce(&link, id).await;
 		}
@@ -354,12 +379,12 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 		match external_address(&socket).await {
 			Ok(addr) => break addr,
 			Err(e) => {
-				eprintln!("{e} — пробую снова через 5 с");
+				warn!("{e} — пробую снова через 5 с");
 				tokio::time::sleep(Duration::from_secs(5)).await;
 			}
 		}
 	};
-	println!("Мой внешний адрес: {my_addr}");
+	say!("Мой внешний адрес: {my_addr}");
 
 	// 4) Анонс + сохранение id.
 	let mut my_id = announce_and_save(&link, my_nick, my_addr).await?;
@@ -380,7 +405,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 	let mut next_stun = Instant::now() + STUN_RECHECK;
 	let mut ka_idx = 0usize;
 
-	println!("Ищу `{prefix}` в чате (каждые {} с)...", VK_POLL.as_secs());
+	say!("Ищу `{prefix}` в чате (каждые {} с)...", VK_POLL.as_secs());
 
 	// Задача-приёмник: `recv_from().await` → канал. У токоговского UdpSocket
 	// нет блокирующего приёма с адресом отправителя, поэтому так.
@@ -403,9 +428,9 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 					suppressed += 1;
 					if last_err_log.is_none_or(|t| t.elapsed() >= RECV_ERR_LOG_EVERY) {
 						if suppressed > 1 {
-							eprintln!("recv: {e} (пропущено дублей: {})", suppressed - 1);
+							warn!("recv: {e} (пропущено дублей: {})", suppressed - 1);
 						} else {
-							eprintln!("recv: {e}");
+							warn!("recv: {e}");
 						}
 						last_err_log = Some(Instant::now());
 						suppressed = 0;
@@ -415,9 +440,32 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 		}
 	});
 
+	// Чат: строки из stdin → пир. EOF (Ctrl+Z в Windows-консоли) закрывает
+	// ветку чтения, чтобы select не крутился на пустом канале.
+	let (tx_chat, mut rx_chat) = tokio::sync::mpsc::channel::<String>(32);
+	tokio::spawn(async move {
+		// BufReader даёт read_line: у самого tokio::io::Stdin его нет.
+		let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+		let mut line = String::new();
+		loop {
+			line.clear();
+			match stdin.read_line(&mut line).await {
+				Ok(0) => break, // EOF
+				Ok(_) => {
+					let text = line.trim_end_matches(['\n', '\r']);
+					if !text.is_empty() && tx_chat.send(text.to_owned()).await.is_err() {
+						break; // главный цикл завершился
+					}
+				}
+				Err(_) => break,
+			}
+		}
+	});
+	let mut chat_open = true;
+
 	let ctrl_c = async {
 		if tokio::signal::ctrl_c().await.is_ok() {
-			println!("\nCtrl+C — завершаю работу");
+			say!("Ctrl+C — завершаю работу");
 		}
 	};
 	tokio::pin!(ctrl_c);
@@ -429,6 +477,24 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 				break;
 			}
 			_ = tick.tick() => {}
+			msg = rx_chat.recv(), if chat_open => {
+				match msg {
+					Some(text) => {
+						if !connected {
+							warn!("«{text}» не отправлено: соединение ещё не установлено");
+						} else if let Some(p) = peer {
+							if text.len() > MAX_CHAT_BYTES {
+								warn!("сообщение длиннее {MAX_CHAT_BYTES} байт — не отправлено");
+							} else if let Err(e) = socket.send_to(text.as_bytes(), p).await {
+								warn!("отправка → {p}: {e}");
+							} else {
+								say!("→ {target}: {text}");
+							}
+						}
+					}
+					None => chat_open = false, // stdin закрылся — больше не читаем
+				}
+			}
 		}
 		let now = Instant::now();
 
@@ -438,7 +504,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			let addr = keepalive[ka_idx % keepalive.len()];
 			ka_idx = ka_idx.wrapping_add(1);
 			if let Err(e) = socket.send_to(b"KA", addr).await {
-				eprintln!("keepalive → {addr}: {e}");
+				warn!("keepalive → {addr}: {e}");
 			}
 		}
 
@@ -450,15 +516,18 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 				continue; // чужой пакет (ответы на keepalive, мусор) — игнор
 			}
 			if let Some(p) = peer.filter(|p| *p != from) {
-				println!("Пир {target} сменил адрес: {p} → {from} (NAT-ребаундинг)");
+				say!("Пир {target} сменил адрес: {p} → {from} (NAT-ребаундинг)");
 			}
 			peer = Some(from);
 			if !connected {
 				connected = true;
-				println!(
-					"Соединение с {target} ({from}) установлено: `{}`",
-					String::from_utf8_lossy(&payload).trim()
-				);
+				say!("Соединение с {target} ({from}) установлено");
+			}
+			// Текстовые сообщения чата (не HELLO) — печатаем.
+			let text = String::from_utf8_lossy(&payload);
+			let text = text.trim();
+			if connected && !text.is_empty() && !text.starts_with(HELLO_PREFIX) {
+				say!("💬 {target}: {text}");
 			}
 		}
 
@@ -469,7 +538,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 				Ok(Some(msg)) => {
 					if let Some((nick, addr)) = parse_announce(&msg) {
 						if nick == target && addr != my_addr && peer != Some(addr) {
-							println!("find: `{msg}` → цель {addr}");
+							say!("find: `{msg}` → цель {addr}");
 							peer = Some(addr);
 							punch_start = Some(now);
 							next_hello = Instant::now();
@@ -478,7 +547,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 					// прочее (свой/чужой/мусор) — молча игнорируем
 				}
 				Ok(None) => {}
-				Err(e) => eprintln!("find: {e}"),
+				Err(e) => warn!("find: {e}"),
 			}
 		}
 
@@ -488,13 +557,13 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			if now >= next_hello {
 				next_hello = now + every;
 				if let Err(e) = socket.send_to(hello_pkt.as_bytes(), p).await {
-					eprintln!("HELLO → {p}: {e}");
+					warn!("HELLO → {p}: {e}");
 				}
 			}
 
 			// Провал punching: 60 с без ответа.
 			if !connected && punch_start.is_some_and(|t| t.elapsed() >= PUNCH_TIMEOUT) {
-				eprintln!(
+				warn!(
 					"{} с без ответа — соединение с {target} не удалось",
 					PUNCH_TIMEOUT.as_secs()
 				);
@@ -508,18 +577,18 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			next_stun = now + STUN_RECHECK;
 			match external_address(&socket).await {
 				Ok(addr) if addr != my_addr => {
-					println!("Внешний адрес сменился: {my_addr} → {addr}");
+					say!("Внешний адрес сменился: {my_addr} → {addr}");
 					drop_announce(&link, my_id).await;
 					match announce_and_save(&link, my_nick, addr).await {
 						Ok(new_id) => {
 							my_id = new_id;
 							my_addr = addr;
 						}
-						Err(e) => eprintln!("re-announce: {e}"),
+						Err(e) => warn!("re-announce: {e}"),
 					}
 				}
 				Ok(_) => {}
-				Err(e) => eprintln!("STUN re-check: {e}"),
+				Err(e) => warn!("STUN re-check: {e}"),
 			}
 		}
 	}

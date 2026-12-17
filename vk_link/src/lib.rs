@@ -192,11 +192,9 @@ fn _announce(text: &str) -> Result<i64, String> {
 
 		match resp {
 			// messages.send возвращает id отправленного сообщения (число).
+			// Logs не пишем: вызывающая сторона логирует сама, иначе дубли.
 			Ok(v) => match v.as_i64() {
-				Some(id) => {
-					println!("announce: отправлено, id={id}");
-					Ok(id)
-				}
+				Some(id) => Ok(id),
 				None => Err(format!("announce: VK вернул неожиданный ответ: {v}")),
 			},
 			Err(e) => Err(format!("announce: ошибка VK: {e}")),
@@ -229,10 +227,8 @@ fn _delete(message_id: i64) -> Result<(), String> {
 			).await;
 
 		match resp {
-			Ok(v) if v.as_i64() == Some(1) => {
-				println!("delete: сообщение {message_id} удалено");
-				Ok(())
-			}
+			// Logs не пишем: вызывающая сторона логирует сама, иначе дубли.
+			Ok(v) if v.as_i64() == Some(1) => Ok(()),
 			Ok(v) => Err(format!("delete: VK вернул неожиданный ответ: {v}")),
 			Err(e) => Err(format!("delete: ошибка VK: {e}")),
 		}

@@ -11,8 +11,11 @@ path = "src/main.rs"
 # Загрузчик HuliNet VK Link (hnet_link.dll).
 libloading = "0.9"
 
-# Асинхронный рантайм: UDP-сокет, таймеры, spawn_blocking, Ctrl+C.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+# Асинхронный рантайм: UDP-сокет, таймеры, spawn_blocking, Ctrl+C, stdin-чат.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync", "io-std", "io-util"] }
 
 # STUN: внешний адрес нашего сокета.
 stunclient = { version = "0.4.2", features = ["async"] }
+
+# Метки времени в логе (локальное время + миллисекунды).
+chrono = "0.4"
