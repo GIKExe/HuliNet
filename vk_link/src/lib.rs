@@ -249,17 +249,21 @@ fn _history() -> Result<Vec<String>, String> {
 	struct Request {
 		peer_id: i64,
 		count: i64,
+		extended: bool,
 	}
 
 	let rt = runtime()?;
 	rt.block_on(async {
-		// messages.get: count — максимум 200 за запрос.
+		// messages.getHistory: до 200 сообщений за запрос.
+		// (Не messages.get — у него параметр `filter` теперь обязателен
+		// со значением 8, и VK отваливается с ошибкой 100 при любом значении.)
 		let resp: Result<serde_json::Value, vkclient::VkApiError> = api
 			.send_request(
-				"messages.get",
+				"messages.getHistory",
 				Request {
 					peer_id: CHANEL_ID,
 					count: 200,
+					extended: false,
 				},
 			).await;
 

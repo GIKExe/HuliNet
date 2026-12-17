@@ -8,10 +8,11 @@ name = "hnet"
 path = "src/main.rs"
 
 [dependencies]
-# Загрузчик HoleNet VK Link (holenet_link.dll)
+# Загрузчик HuliNet VK Link (hnet_link.dll).
 libloading = "0.9"
 
-# Зависимости старого STUN/TUN-теста — вернуть при раскомментировании:
-# tun-rs = { version = "2.8.21", features = ["async"] }
-# tokio = { version = "1.54.2", features = ["full"] }
-# stunclient = { version = "0.4.2", features = ["async"] }
+# Асинхронный рантайм: UDP-сокет, таймеры, spawn_blocking, Ctrl+C.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+
+# STUN: внешний адрес нашего сокета.
+stunclient = { version = "0.4.2", features = ["async"] }
