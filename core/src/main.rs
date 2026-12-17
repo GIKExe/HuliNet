@@ -48,6 +48,9 @@ const HELLO_EVERY: Duration = Duration::from_secs(2);
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Как часто перепроверять внешний адрес через STUN.
 const STUN_RECHECK: Duration = Duration::from_secs(60);
+/// Как часто логировать ошибки приёма (ICMP-шторм 10054 может
+/// идти потоком при HELLO в мёртвый адрес — спамить лог незачем).
+const RECV_ERR_LOG_EVERY: Duration = Duration::from_secs(30);
 /// Пакет рукопожатия: `HNET1|<ник>`.
 const HELLO_PREFIX: &str = "HNET1|";
 
@@ -385,6 +388,10 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 	let socket_rx = socket.clone();
 	tokio::spawn(async move {
 		let mut buf = [0u8; 1500];
+		// Ошибки приёма (прежде всего ICMP→WSAECONNRESET при HELLO в
+		// мёртвый адрес) ожидаемы и приходят потоком — логируем редко.
+		let mut last_err_log: Option<Instant> = None;
+		let mut suppressed = 0u64;
 		loop {
 			match socket_rx.recv_from(&mut buf).await {
 				Ok((len, from)) => {
@@ -392,8 +399,18 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 						break; // главный цикл завершился
 					}
 				}
-				// Ошибки вроде ICMP ECONNRESET — логируем и продолжаем.
-				Err(e) => eprintln!("recv: {e}"),
+				Err(e) => {
+					suppressed += 1;
+					if last_err_log.is_none_or(|t| t.elapsed() >= RECV_ERR_LOG_EVERY) {
+						if suppressed > 1 {
+							eprintln!("recv: {e} (пропущено дублей: {})", suppressed - 1);
+						} else {
+							eprintln!("recv: {e}");
+						}
+						last_err_log = Some(Instant::now());
+						suppressed = 0;
+					}
+				}
 			}
 		}
 	});
@@ -425,9 +442,18 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			}
 		}
 
-		// b) приём: любой пакет от пира = соединение установлено.
+		// b) приём: пакет от IP пира = соединение установлено.
+		//    Если NAT пира сменил порт (ребаундинг) — переприсваиваем
+		//    пир на новый адрес, HELLO дальше пойдут уже туда.
 		while let Ok((from, payload)) = rx.try_recv() {
-			if Some(from) == peer && !connected {
+			if !peer.is_some_and(|p| p.ip() == from.ip()) {
+				continue; // чужой пакет (ответы на keepalive, мусор) — игнор
+			}
+			if let Some(p) = peer.filter(|p| *p != from) {
+				println!("Пир {target} сменил адрес: {p} → {from} (NAT-ребаундинг)");
+			}
+			peer = Some(from);
+			if !connected {
 				connected = true;
 				println!(
 					"Соединение с {target} ({from}) установлено: `{}`",
