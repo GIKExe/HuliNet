@@ -8,12 +8,15 @@
 //     id сообщения сохранить в hnet.state;
 //  5. цикл:
 //     - keepalive: пакеты на любой внешний адрес (освежают NAT-запись),
+//       каждые 10 с — и в поиске, и в живом соединении,
 //     - find `<цель>;` в истории чата → hole punching: HELLO каждую секунду,
-//       таймаут 60 с;
-//     - перепроверка STUN: адрес сменился → переподать анонс,
+//       таймаут 15 с; провал → автопереподключение (не выход из программы),
+//     - перепроверка STUN (только пока НЕ соединены): адрес сменился →
+//       переподать анонс,
 //  6. пришёл ответ от пира → соединение установлено (поддерживаем HELLO);
 //     после соединения можно переписываться: строки из stdin улетают пиру;
-//  7. Ctrl+C или провал punching → подчистка (удалить свой анонс), выход.
+//     нет пакетов от пира 15 с → соединение умерло → автопереподключение;
+//  7. Ctrl+C → подчистка (удалить свой анонс), выход.
 
 use std::{
 	ffi::{c_char, CStr},
@@ -32,24 +35,32 @@ use tokio::net::UdpSocket;
 const DLL_NAME: &str = "hnet_link.dll";
 /// Файл с id наших анонсов (рядом с .exe).
 const STATE_FILE: &str = "hnet.state";
-/// STUN-сервер для получения внешнего адреса.
-const STUN_SERVER: &str = "stun.sipnet.ru:3478";
+/// STUN-серверы для получения внешнего адреса: пробуем по очереди —
+/// если первый тормозит/недоступен, уходим на следующий.
+const STUN_SERVERS: [&str; 2] = ["stun.sipnet.ru:3478", "stun.l.google.com:19302"];
 /// Адреса для keepalive: подходит любой внешний — пакет лишь освежает
 /// NAT-запись. Ошибки (ICMP от мёртвых адресов) глотаем.
 const KEEPALIVE_TARGETS: [&str; 3] = ["178.36.15.224:17888", "8.8.8.8:53", "1.1.1.1:53"];
 
 /// Интервал опроса VK про анонсы цели (следим за лимитами: не чаще раза в 2–3 с).
 const VK_POLL: Duration = Duration::from_secs(3);
-/// Интервал keepalive (таймаут NAT ~90 с).
+/// Интервал keepalive (таймаут NAT ~90 с): шлётся всегда — и в поиске,
+/// и в живом соединении.
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 /// Интервал HELLO во время punching.
 const PUNCH_EVERY: Duration = Duration::from_secs(1);
 /// Интервал HELLO после установки соединения.
 const HELLO_EVERY: Duration = Duration::from_secs(2);
-/// Нет ответа за это время → соединение не удалось.
-const PUNCH_TIMEOUT: Duration = Duration::from_secs(60);
-/// Как часто перепроверять внешний адрес через STUN.
+/// Нет ответа за это время → попытка соединения провалена → автопереподключение.
+const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// В живом соединении пир шлёт HELLO каждые HELLO_EVERY секунд. Нет его
+/// пакетов дольше этого времени → соединение считаем умершим → переподключение.
+const DEAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Как часто перепроверять внешний адрес через STUN (только пока не соединены).
 const STUN_RECHECK: Duration = Duration::from_secs(60);
+/// Таймаут одного STUN-сервера (у библиотеки по умолчанию 10 с — слишком
+/// долго подвешивает основной цикл; ответ обычно приходит за <1 с).
+const STUN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Как часто логировать ошибки приёма (ICMP-шторм 10054 может
 /// идти потоком при HELLO в мёртвый адрес — спамить лог незачем).
 const RECV_ERR_LOG_EVERY: Duration = Duration::from_secs(30);
@@ -279,17 +290,26 @@ fn hello(nick: &str) -> String {
 // ===== STUN =====
 
 /// Внешний адрес нашего сокета (STUN Binding).
+/// Серверы пробуем по очереди; на каждый — не дольше STUN_TIMEOUT.
 async fn external_address(socket: &UdpSocket) -> Result<SocketAddr, String> {
-	let server = STUN_SERVER
-		.to_socket_addrs()
-		.map_err(|e| format!("не удалось распознать адрес `{STUN_SERVER}`: {e}"))?
-		.find(|a| a.is_ipv4())
-		.ok_or_else(|| format!("для `{STUN_SERVER}` нет IPv4-адреса"))?;
-
-	StunClient::new(server)
-		.query_external_address_async(socket)
-		.await
-		.map_err(|e| format!("STUN-запрос к `{STUN_SERVER}` не удался: {e}"))
+	let mut last_err = "STUN: ни один сервер не подошёл".to_owned();
+	for name in STUN_SERVERS {
+		let Some(server) = name
+			.to_socket_addrs()
+			.ok()
+			.and_then(|mut addrs| addrs.find(|a| a.is_ipv4()))
+		else {
+			last_err = format!("STUN: для `{name}` нет IPv4-адреса");
+			continue;
+		};
+		let mut client = StunClient::new(server);
+		client.set_timeout(STUN_TIMEOUT);
+		match client.query_external_address_async(socket).await {
+			Ok(addr) => return Ok(addr),
+			Err(e) => last_err = format!("STUN `{name}`: {e}"),
+		}
+	}
+	Err(last_err)
 }
 
 // ===== Операции с анонсами =====
@@ -397,6 +417,9 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 	let mut peer: Option<SocketAddr> = None; // пира, которого «пробиваем»
 	let mut punch_start: Option<Instant> = None;
 	let mut connected = false;
+	// When the last packet from the peer was received (the peer sends HELLO every 2 seconds
+	// while connected — if it goes silent, we consider the connection dead).
+	let mut last_recv: Option<Instant> = None;
 
 	let mut tick = tokio::time::interval(Duration::from_millis(250));
 	let mut next_find = Instant::now();
@@ -519,6 +542,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 				say!("Пир {target} сменил адрес: {p} → {from} (NAT-ребаундинг)");
 			}
 			peer = Some(from);
+			last_recv = Some(now);
 			if !connected {
 				connected = true;
 				say!("Соединение с {target} ({from}) установлено");
@@ -561,19 +585,40 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 				}
 			}
 
-			// Провал punching: 60 с без ответа.
+			// Провал punching: 15 с без ответа → автопереподключение (не выход):
+			// анонс остаётся, find заново найдёт цель — пир мог перезапуститься,
+			// и у него будет новый адрес.
 			if !connected && punch_start.is_some_and(|t| t.elapsed() >= PUNCH_TIMEOUT) {
 				warn!(
-					"{} с без ответа — соединение с {target} не удалось",
+					"{} с без ответа — пробую переподключиться к {target}",
 					PUNCH_TIMEOUT.as_secs()
 				);
-				drop_announce(&link, my_id).await;
-				std::process::exit(1);
+				peer = None;
+				punch_start = None;
+				next_stun = Instant::now(); // перед новым пробом проверить свой адрес
 			}
 		}
 
-		// e) смена внешнего адреса (перезагрузка роутера/другой порт) → переподать анонс.
-		if now >= next_stun {
+		// d2) Живость соединения: в живом соединении пир шлёт HELLO каждые
+		//     HELLO_EVERY секунд. Молчит дольше DEAD_TIMEOUT → соединение
+		//     умерло → то же автопереподключение.
+		if connected && last_recv.is_some_and(|t| t.elapsed() >= DEAD_TIMEOUT) {
+			warn!(
+				"нет пакетов от {target} {} с — соединение умерло, переподключаюсь",
+				DEAD_TIMEOUT.as_secs()
+			);
+			connected = false;
+			peer = None;
+			punch_start = None;
+			last_recv = None;
+			next_stun = Instant::now();
+		}
+
+		// e) смена внешнего адреса (перезагрузка роутера/другой порт) → переподать
+		//    анонс. Пока соединены — НЕ проверяем: пир отследит смену нашего
+		//    порта по HELLO-пакетам (NAT-ребаундинг), а STUN-запрос на время
+		//    отбирает сокет у задачи-приёмника и может съесть пакет от пира.
+		if !connected && now >= next_stun {
 			next_stun = now + STUN_RECHECK;
 			match external_address(&socket).await {
 				Ok(addr) if addr != my_addr => {
