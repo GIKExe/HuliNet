@@ -22,7 +22,10 @@ use std::{
 	ffi::{c_char, CStr},
 	net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
 	path::PathBuf,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::{Duration, Instant},
 };
 
@@ -291,7 +294,22 @@ fn hello(nick: &str) -> String {
 
 /// Внешний адрес нашего сокета (STUN Binding).
 /// Серверы пробуем по очереди; на каждый — не дольше STUN_TIMEOUT.
-async fn external_address(socket: &UdpSocket) -> Result<SocketAddr, String> {
+///
+/// IMPORTANT: while the query is in flight, `pause` is set — the receive task
+/// stops reading the socket at that moment. The STUN client reads from the same
+/// socket (and steals packets from each other otherwise: the STUN response
+/// gets eaten by the receiver → timeout, a packet from the peer gets eaten by
+/// STUN → lost). During the pause, packets accumulate in the kernel buffer
+/// and are read after the query completes — nothing is lost.
+async fn external_address(socket: &UdpSocket, pause: &AtomicBool) -> Result<SocketAddr, String> {
+	pause.store(true, Ordering::SeqCst);
+	let result = stun_query(socket).await;
+	pause.store(false, Ordering::SeqCst);
+	result
+}
+
+/// Query to all STUN servers in order (with STUN_TIMEOUT per server).
+async fn stun_query(socket: &UdpSocket) -> Result<SocketAddr, String> {
 	let mut last_err = "STUN: ни один сервер не подошёл".to_owned();
 	for name in STUN_SERVERS {
 		let Some(server) = name
@@ -395,8 +413,12 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			.await
 			.map_err(|e| format!("не удалось забиндить UDP-сокет: {e}"))?,
 	);
+	// Флаг «идёт STUN-запрос» (см. external_address): приёмник на это
+	// время перестаёт читать сокет, чтобы STUN-клиент не воевал с ним
+	// за пакеты.
+	let stun_pause = Arc::new(AtomicBool::new(false));
 	let mut my_addr = loop {
-		match external_address(&socket).await {
+		match external_address(&socket, &stun_pause).await {
 			Ok(addr) => break addr,
 			Err(e) => {
 				warn!("{e} — пробую снова через 5 с");
@@ -432,8 +454,11 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 
 	// Задача-приёмник: `recv_from().await` → канал. У токоговского UdpSocket
 	// нет блокирующего приёма с адресом отправителя, поэтому так.
+	// Во время STUN-запросов (флаг паузы) приём не идёт — пакеты колятся
+	// в буфере ядра и читаются после запроса.
 	let (tx, mut rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(16);
 	let socket_rx = socket.clone();
+	let pause_rx = stun_pause.clone();
 	tokio::spawn(async move {
 		let mut buf = [0u8; 1500];
 		// Ошибки приёма (прежде всего ICMP→WSAECONNRESET при HELLO в
@@ -441,13 +466,18 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 		let mut last_err_log: Option<Instant> = None;
 		let mut suppressed = 0u64;
 		loop {
-			match socket_rx.recv_from(&mut buf).await {
-				Ok((len, from)) => {
+			if pause_rx.load(Ordering::SeqCst) {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+				continue;
+			}
+			// Короткий таймаут, чтобы регулярно сверяться с флагом паузы.
+			match tokio::time::timeout(Duration::from_millis(200), socket_rx.recv_from(&mut buf)).await {
+				Ok(Ok((len, from))) => {
 					if tx.send((from, buf[..len].to_vec())).await.is_err() {
 						break; // главный цикл завершился
 					}
 				}
-				Err(e) => {
+				Ok(Err(e)) => {
 					suppressed += 1;
 					if last_err_log.is_none_or(|t| t.elapsed() >= RECV_ERR_LOG_EVERY) {
 						if suppressed > 1 {
@@ -459,6 +489,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 						suppressed = 0;
 					}
 				}
+				Err(_) => {} // 200 мс без пакетов — это не ошибка
 			}
 		}
 	});
@@ -620,7 +651,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 		//    отбирает сокет у задачи-приёмника и может съесть пакет от пира.
 		if !connected && now >= next_stun {
 			next_stun = now + STUN_RECHECK;
-			match external_address(&socket).await {
+			match external_address(&socket, &stun_pause).await {
 				Ok(addr) if addr != my_addr => {
 					say!("Внешний адрес сменился: {my_addr} → {addr}");
 					drop_announce(&link, my_id).await;
