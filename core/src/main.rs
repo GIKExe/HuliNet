@@ -12,7 +12,7 @@
 //     - перепроверка STUN (только пока НЕ соединены): адрес сменился →
 //       переподать анонс,
 //  6. пришёл ответ от пира → соединение установлено: HELLO больше не шлём,
-//     только keepalive — KA пирy каждые 10 с (отдельная задача, свой таймер:
+//     только keepalive — KA пиру каждые 10 с (отдельная задача, свой таймер:
 //     VK/STUN не могут её задержать) + KACK-ответ на KA от пира. KA не
 //     подтверждена KACK за 2 с → отправляем KA снова. Внешние KA-пакеты на
 //     случайные адреса (освежение NAT) — каждые 10 с, всегда.
@@ -51,7 +51,7 @@ const KEEPALIVE_TARGETS: [&str; 3] = ["178.36.15.224:17888", "8.8.8.8:53", "1.1.
 /// Интервал опроса VK про анонсы цели (следим за лимитами: не чаще раза в 2–3 с).
 const VK_POLL: Duration = Duration::from_secs(3);
 /// Интервал keepalive (таймаут NAT ~90 с): внешние KA-пакеты шлются всегда,
-/// а в живом соединении KA шлётся ещё и пирy (задача keepalive).
+/// а в живом соединении KA шлётся ещё и пиру (задача keepalive).
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 /// Интервал HELLO во время пробивания NAT (в живом соединении HELLO нет).
 const PUNCH_EVERY: Duration = Duration::from_millis(500);
@@ -61,7 +61,7 @@ const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// в ответ на наши KA). Нет его пакетов дольше этого времени → соединение
 /// считаем умершим → переподключение.
 const DEAD_TIMEOUT: Duration = Duration::from_secs(15);
-/// Наша KA пирy не подтверждена KACK дольше этого времени → отправляем KA
+/// Наша KA пиру не подтверждена KACK дольше этого времени → отправляем KA
 /// снова: потерянный пакет не должен «убить» NAT-запись/соединение.
 const KA_RETRY: Duration = Duration::from_secs(2);
 /// Как часто перепроверять внешний адрес через STUN (только пока не соединены).
@@ -74,7 +74,7 @@ const STUN_TIMEOUT: Duration = Duration::from_secs(3);
 const RECV_ERR_LOG_EVERY: Duration = Duration::from_secs(30);
 /// Пакет рукопожатия: `HNET1|<ник>`.
 const HELLO_PREFIX: &str = "HNET1|";
-/// Keepalive-пакет пирy: освежает NAT-запись с обеих сторон.
+/// Keepalive-пакет пиру: освежает NAT-запись с обеих сторон.
 const KA_TXT: &str = "KA";
 /// Подтверждение KA: пир, получивший KA, отвечает KACK — значит, нашу KA
 /// он получил и повторять не нужно.
@@ -306,11 +306,11 @@ fn hello(nick: &str) -> String {
 /// Захватывается на доли микросекунды; под замком — никаких await.
 #[derive(Default)]
 struct KaState {
-	/// Живое соединение с пиром: KA шлётся пирy.
+	/// Живое соединение с пиром: KA шлётся пиру.
 	active: bool,
 	/// Адрес пира (актуален, когда active=true; меняется при NAT-ребаундинге).
 	peer: Option<SocketAddr>,
-	/// Наша KA пирy, ещё не подтверждённая KACK (для повторa через KA_RETRY).
+	/// Наша KA пиру, ещё не подтверждённая KACK (для повтора через KA_RETRY).
 	pending: Option<Instant>,
 	/// KA от пира, на которую нужно ответить KACK.
 	ack: Option<SocketAddr>,
@@ -334,7 +334,8 @@ async fn external_address(socket: &UdpSocket, pause: &AtomicBool) -> Result<Sock
 	result
 }
 
-/// Query to all STUN servers in order (with STUN_TIMEOUT per server).
+/// Опрос STUN-серверов по очереди (на каждый — не дольше STUN_TIMEOUT;
+/// первый не ответил/недоступен — идём дальше).
 async fn stun_query(socket: &UdpSocket) -> Result<SocketAddr, String> {
 	let mut last_err = "STUN: ни один сервер не подошёл".to_owned();
 	for name in STUN_SERVERS {
@@ -479,9 +480,9 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 
 	say!("Ищу `{prefix}` в чате (каждые {} с)...", VK_POLL.as_secs());
 
-	// Задача-приёмник: `recv_from().await` → канал. У токоговского UdpSocket
+	// Задача-приёмник: `recv_from().await` → канал. У UdpSocket из tokio
 	// нет блокирующего приёма с адресом отправителя, поэтому так.
-	// Во время STUN-запросов (флаг паузы) приём не идёт — пакеты колятся
+	// Во время STUN-запросов (флаг паузы) приём не идёт — пакеты копятся
 	// в буфере ядра и читаются после запроса.
 	let (tx, mut rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(16);
 	let socket_rx = socket.clone();
@@ -524,7 +525,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 	// Общее состояние keepalive (главный цикл ↔ задача keepalive).
 	let ka_state = Arc::new(Mutex::new(KaState::default()));
 
-	// Задача keepalive: KA пирy каждые 10 с + повтор через KA_RETRY без KACK
+	// Задача keepalive: KA пиру каждые 10 с + повтор через KA_RETRY без KACK
 	// + KACK-ответы на KA от пира. Отдельная задача с собственным таймером —
 	// KA не задерживается, пока главный цикл ждёт VK-опрос или STUN
 	// (блокирующие вызовы DLL): у KA приоритет. Под замком — никаких await.
@@ -546,7 +547,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 					}
 				}
 
-				// 2) KA пирy: по расписанию (каждые 10 с) или повтор через
+				// 2) KA пиру: по расписанию (каждые 10 с) или повтор через
 				//    KA_RETRY, если предыдущая KA не подтверждена KACK.
 				let (active, peer, retry) = {
 					let st = ka.lock().unwrap();
@@ -574,6 +575,19 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			}
 		});
 	}
+
+	// Сброс keepalive: KA-задача перестаёт слать KA. Вызывается при провале
+	// пробивания и при детекции мёртвого соединения — иначе KA-задача
+	// продолжала бы слать KA по устаревшему адресу.
+	let ka_reset = {
+		let ka = ka_state.clone();
+		move || {
+			let mut st = ka.lock().unwrap();
+			st.active = false;
+			st.peer = None;
+			st.pending = None;
+		}
+	};
 
 	// Чат: строки из stdin → пир. EOF (Ctrl+Z в Windows-консоли) закрывает
 	// ветку чтения, чтобы select не крутился на пустом канале.
@@ -700,7 +714,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 		}
 
 		// d) HELLO: только во время пробивания NAT (каждые 500 мс).
-		//    В живом соединении HELLO не шлём — пирy работают KA
+		//    В живом соединении HELLO не шлём — пиру работают KA
 		//    (задача keepalive: каждые 10 с + повтор без KACK).
 		if let Some(p) = peer {
 			if !connected && now >= next_hello {
@@ -721,10 +735,7 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 				peer = None;
 				punch_start = None;
 				next_stun = Instant::now(); // перед новым пробом проверить свой адрес
-				let mut st = ka_state.lock().unwrap();
-				st.active = false;
-				st.peer = None;
-				st.pending = None;
+				ka_reset();
 			}
 		}
 
@@ -741,16 +752,13 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 			punch_start = None;
 			last_recv = None;
 			next_stun = Instant::now();
-			let mut st = ka_state.lock().unwrap();
-			st.active = false;
-			st.peer = None;
-			st.pending = None;
+			ka_reset();
 		}
 
 		// e) смена внешнего адреса (перезагрузка роутера/другой порт) → переподать
-		//    анонс. Пока соединены — НЕ проверяем: пир отследит смену нашего
-		//    порта по HELLO-пакетам (NAT-ребаундинг), а STUN-запрос на время
-		//    отбирает сокет у задачи-приёмника и может съесть пакет от пира.
+		//    анонс. Пока соединены — НЕ проверяем: NAT-запись держат KA-пакеты,
+		//    а STUN-запрос на время отбирает сокет у задачи-приёмника и может
+		//    съесть пакет от пира.
 		if !connected && now >= next_stun {
 			next_stun = now + STUN_RECHECK;
 			match external_address(&socket, &stun_pause).await {
