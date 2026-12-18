@@ -20,9 +20,9 @@
 //     нет пакетов от пира 15 с → соединение умерло → автопереподключение;
 //  7. Ctrl+C → подчистка (удалить свой анонс), выход.
 //
-// Модули: config (настройки), log (метки времени), vk (DLL VK-чата),
-// state (hnet.state), announce (формат анонса), stun (внешний адрес),
-// ka (keepalive). Здесь — CLI и главный цикл узла.
+// Модули: config (настройки), log (метки времени), link (универсальный
+// линк hnet_link.dll), state (hnet.state), announce (формат анонса),
+// stun (внешний адрес), ka (keepalive). Здесь — CLI и главный цикл узла.
 
 use std::{
 	net::SocketAddr,
@@ -55,10 +55,10 @@ macro_rules! warn {
 mod announce;
 mod config;
 mod ka;
+mod link;
 mod log;
 mod state;
 mod stun;
-mod vk;
 
 use announce::{announce_and_save, drop_announce, hello, parse_announce, valid_nick};
 use config::{
@@ -68,7 +68,7 @@ use config::{
 use ka::{KaState, spawn_ka_task};
 use state::read_state;
 use stun::external_address;
-use vk::load_link;
+use link::load_link;
 
 // ===== main =====
 

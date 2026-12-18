@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::config::HELLO_PREFIX;
 use crate::state::{read_state, write_state};
-use crate::vk::VkLink;
+use crate::link::HnetLink;
 
 /// Текст анонса: `<ник>;<IP-hex 8>-<порт-hex 4>` (например `apple;CB8DF423-0C07`).
 pub fn announce_text(nick: &str, addr: SocketAddr) -> String {
@@ -37,7 +37,7 @@ pub fn hello(nick: &str) -> String {
 
 /// Удаляет наш анонс из чата и убирает его id из hnet.state.
 /// При ошибке id остаётся в state — при следующем запуске повторим.
-pub async fn drop_announce(link: &VkLink, id: i64) -> bool {
+pub async fn drop_announce(link: &HnetLink, id: i64) -> bool {
 	match link.delete(id).await {
 		Ok(()) => {
 			say!("delete: анонс {id} удалён из чата");
@@ -54,7 +54,7 @@ pub async fn drop_announce(link: &VkLink, id: i64) -> bool {
 }
 
 /// Отправляет анонс `<ник>;<адрес>` и сохраняет его id в hnet.state.
-pub async fn announce_and_save(link: &VkLink, nick: &str, addr: SocketAddr) -> Result<i64, String> {
+pub async fn announce_and_save(link: &HnetLink, nick: &str, addr: SocketAddr) -> Result<i64, String> {
 	let text = announce_text(nick, addr);
 	let id = link.announce(&text).await?;
 	say!("announce: `{text}` → id {id}");

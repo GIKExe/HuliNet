@@ -1,4 +1,4 @@
-// ===== VK-чат: hnet_link.dll (C-ABI экспорты) =====
+// ===== Линк-слой: hnet_link.dll (универсальные C-ABI экспорты) =====
 //
 // Все вызовы DLL блокирующие — обёрнуты в spawn_blocking (функция blocking).
 
@@ -14,14 +14,14 @@ pub const DLL_NAME: &str = "hnet_link.dll";
 /// Указатели на экспорты DLL: сырые fn-указатели — `Copy`,
 /// их безопасно двигать в `spawn_blocking`.
 #[derive(Clone, Copy)]
-pub struct VkLink {
+pub struct HnetLink {
 	init: unsafe extern "C" fn(*mut c_char, i32) -> i32,
 	announce: unsafe extern "C" fn(*const c_char, usize, *mut c_char, i32) -> i64,
 	delete: unsafe extern "C" fn(i64, *mut c_char, i32) -> i32,
 	find: unsafe extern "C" fn(*const c_char, usize, *mut c_char, i32) -> i32,
 }
 
-impl VkLink {
+impl HnetLink {
 	/// init: загрузить токен из `vk.token`.
 	pub async fn init(&self) -> Result<(), String> {
 		let f = self.init;
@@ -96,7 +96,7 @@ impl VkLink {
 
 /// Ищет DLL строго рядом с .exe и загружает её.
 /// Возвращает экспорты + саму `Library` (она должна жить всё время работы).
-pub fn load_link() -> Result<(VkLink, Library), String> {
+pub fn load_link() -> Result<(HnetLink, Library), String> {
 	let path = exe_dir()?.join(DLL_NAME);
 	if !path.is_file() {
 		return Err(format!("`{DLL_NAME}` не найдена — положи её рядом с hnet.exe"));
@@ -106,7 +106,7 @@ pub fn load_link() -> Result<(VkLink, Library), String> {
 	let lib = unsafe { Library::new(&path) }
 		.map_err(|e| format!("не удалось загрузить `{}`: {e}", path.display()))?;
 
-	let link = VkLink {
+	let link = HnetLink {
 		init: sym(&lib, b"init\0")?,
 		announce: sym(&lib, b"announce\0")?,
 		delete: sym(&lib, b"delete\0")?,
