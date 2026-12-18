@@ -19,11 +19,13 @@
 //     После соединения можно переписываться: строки из stdin улетают пиру;
 //     нет пакетов от пира 15 с → соединение умерло → автопереподключение;
 //  7. Ctrl+C → подчистка (удалить свой анонс), выход.
+//
+// Модули: config (настройки), log (метки времени), vk (DLL VK-чата),
+// state (hnet.state), announce (формат анонса), stun (внешний адрес),
+// ka (keepalive). Здесь — CLI и главный цикл узла.
 
 use std::{
-	ffi::{c_char, CStr},
-	net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
-	path::PathBuf,
+	net::SocketAddr,
 	sync::{
 		Arc,
 		Mutex,
@@ -32,361 +34,41 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use libloading::Library;
-use stunclient::StunClient;
-use tokio::io::AsyncBufReadExt;
-use tokio::net::UdpSocket;
+use tokio::{io::AsyncBufReadExt, net::UdpSocket};
 
-/// Имя DLL: ищется строго рядом с .exe.
-const DLL_NAME: &str = "hnet_link.dll";
-/// Файл с id наших анонсов (рядом с .exe).
-const STATE_FILE: &str = "hnet.state";
-/// STUN-серверы для получения внешнего адреса: пробуем по очереди —
-/// если первый тормозит/недоступен, уходим на следующий.
-const STUN_SERVERS: [&str; 2] = ["stun.sipnet.ru:3478", "stun.l.google.com:19302"];
-/// Адреса для keepalive: подходит любой внешний — пакет лишь освежает
-/// NAT-запись. Ошибки (ICMP от мёртвых адресов) глотаем.
-const KEEPALIVE_TARGETS: [&str; 3] = ["178.36.15.224:17888", "8.8.8.8:53", "1.1.1.1:53"];
-
-/// Интервал опроса VK про анонсы цели (следим за лимитами: не чаще раза в 2–3 с).
-const VK_POLL: Duration = Duration::from_secs(3);
-/// Интервал keepalive (таймаут NAT ~90 с): внешние KA-пакеты шлются всегда,
-/// а в живом соединении KA шлётся ещё и пиру (задача keepalive).
-const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
-/// Интервал HELLO во время пробивания NAT (в живом соединении HELLO нет).
-const PUNCH_EVERY: Duration = Duration::from_millis(500);
-/// Нет ответа за это время → попытка соединения провалена → автопереподключение.
-const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
-/// В живом соединении пир шлёт KA каждые KEEPALIVE_EVERY секунд (+ KACK
-/// в ответ на наши KA). Нет его пакетов дольше этого времени → соединение
-/// считаем умершим → переподключение.
-const DEAD_TIMEOUT: Duration = Duration::from_secs(15);
-/// Наша KA пиру не подтверждена KACK дольше этого времени → отправляем KA
-/// снова: потерянный пакет не должен «убить» NAT-запись/соединение.
-const KA_RETRY: Duration = Duration::from_secs(2);
-/// Как часто перепроверять внешний адрес через STUN (только пока не соединены).
-const STUN_RECHECK: Duration = Duration::from_secs(60);
-/// Таймаут одного STUN-сервера (у библиотеки по умолчанию 10 с — слишком
-/// долго подвешивает основной цикл; ответ обычно приходит за <1 с).
-const STUN_TIMEOUT: Duration = Duration::from_secs(3);
-/// Как часто логировать ошибки приёма (ICMP-шторм 10054 может
-/// идти потоком при HELLO в мёртвый адрес — спамить лог незачем).
-const RECV_ERR_LOG_EVERY: Duration = Duration::from_secs(30);
-/// Пакет рукопожатия: `HNET1|<ник>`.
-const HELLO_PREFIX: &str = "HNET1|";
-/// Keepalive-пакет пиру: освежает NAT-запись с обеих сторон.
-const KA_TXT: &str = "KA";
-/// Подтверждение KA: пир, получивший KA, отвечает KACK — значит, нашу KA
-/// он получил и повторять не нужно.
-const KACK_TXT: &str = "KACK";
-/// Максимальная длина текстового сообщения чата (безопасный размер датаграммы).
-const MAX_CHAT_BYTES: usize = 1200;
-
-// ===== Логирование =====
-
-/// Метка времени `[ЧЧ:ММ:СС.ммм]` (локальное время) для строк лога.
-fn ts() -> String {
-	chrono::Local::now().format("%H:%M:%S%.3f").to_string()
-}
-
+// Макросы лога объявлены ДО mod-объявлений — так они видны во всех
+// модулях крафта (вызывают crate::log::ts()).
 /// Лог в stdout: `[время] сообщение`.
 macro_rules! say {
 	($($arg:tt)*) => {
-		println!("[{}] {}", ts(), format!($($arg)*))
+		println!("[{}] {}", crate::log::ts(), format!($($arg)*))
 	};
 }
 
 /// Лог в stderr: `[время] сообщение`.
 macro_rules! warn {
 	($($arg:tt)*) => {
-		eprintln!("[{}] {}", ts(), format!($($arg)*))
+		eprintln!("[{}] {}", crate::log::ts(), format!($($arg)*))
 	};
 }
 
-// ===== DLL (hnet_link) =====
+mod announce;
+mod config;
+mod ka;
+mod log;
+mod state;
+mod stun;
+mod vk;
 
-/// Указатели на экспорты DLL: сырые fn-указатели — `Copy`,
-/// их безопасно двигать в `spawn_blocking`.
-#[derive(Clone, Copy)]
-struct VkLink {
-	init: unsafe extern "C" fn(*mut c_char, i32) -> i32,
-	announce: unsafe extern "C" fn(*const c_char, usize, *mut c_char, i32) -> i64,
-	delete: unsafe extern "C" fn(i64, *mut c_char, i32) -> i32,
-	find: unsafe extern "C" fn(*const c_char, usize, *mut c_char, i32) -> i32,
-}
-
-impl VkLink {
-	/// init: загрузить токен из `vk.token`.
-	async fn init(&self) -> Result<(), String> {
-		let f = self.init;
-		blocking("init", move || {
-			let mut buf = [0i8; 512];
-			// SAFETY: DLL соблюдает C-контракт; buf — наш локальный.
-			let rc = unsafe { f(buf.as_mut_ptr(), buf.len() as i32) };
-			if rc == 0 {
-				Ok(())
-			} else {
-				Err(text_at(&buf))
-			}
-		})
-		.await
-	}
-
-	/// announce: отправить сообщение, вернуть id сообщения.
-	async fn announce(&self, text: &str) -> Result<i64, String> {
-		let f = self.announce;
-		let text = text.to_owned();
-		blocking("announce", move || {
-			let mut buf = [0i8; 512];
-			// SAFETY: text жив до конца вызова; buf — наш локальный.
-			let id = unsafe { f(text.as_ptr().cast(), text.len(), buf.as_mut_ptr(), buf.len() as i32) };
-			if id > 0 {
-				Ok(id)
-			} else {
-				Err(text_at(&buf))
-			}
-		})
-		.await
-	}
-
-	/// delete: удалить сообщение из чата.
-	async fn delete(&self, message_id: i64) -> Result<(), String> {
-		let f = self.delete;
-		blocking("delete", move || {
-			let mut buf = [0i8; 512];
-			// SAFETY: buf — наш локальный, C-контракт DLL соблюдён.
-			let rc = unsafe { f(message_id, buf.as_mut_ptr(), buf.len() as i32) };
-			if rc == 0 {
-				Ok(())
-			} else {
-				Err(text_at(&buf))
-			}
-		})
-		.await
-	}
-
-	/// find: первое сообщение, начинающееся с `prefix` (`None` — не найдено).
-	async fn find(&self, prefix: &str) -> Result<Option<String>, String> {
-		let f = self.find;
-		let prefix = prefix.to_owned();
-		blocking("find", move || {
-			let mut buf = [0i8; 1024];
-			// SAFETY: prefix жив до конца вызова; buf — наш локальный.
-			let len = unsafe { f(prefix.as_ptr().cast(), prefix.len(), buf.as_mut_ptr(), buf.len() as i32) };
-			match len {
-				n if n > 0 => {
-					if n as usize + 1 > buf.len() {
-						warn!("find: сообщение длиннее буфера ({} байт) — текст усечён", n);
-					}
-					Ok(Some(text_at(&buf)))
-				}
-				0 => Ok(None),
-				_ => Err(text_at(&buf)),
-			}
-		})
-		.await
-	}
-}
-
-/// Ищет DLL строго рядом с .exe и загружает её.
-/// Возвращает экспорты + саму `Library` (она должна жить всё время работы).
-fn load_link() -> Result<(VkLink, Library), String> {
-	let path = exe_dir()?.join(DLL_NAME);
-	if !path.is_file() {
-		return Err(format!("`{DLL_NAME}` не найдена — положи её рядом с hnet.exe"));
-	}
-
-	// SAFETY: DLL загружается один раз; указатели валидны, пока жив `lib`.
-	let lib = unsafe { Library::new(&path) }
-		.map_err(|e| format!("не удалось загрузить `{}`: {e}", path.display()))?;
-
-	let link = VkLink {
-		init: sym(&lib, b"init\0")?,
-		announce: sym(&lib, b"announce\0")?,
-		delete: sym(&lib, b"delete\0")?,
-		find: sym(&lib, b"find\0")?,
-	};
-	Ok((link, lib))
-}
-
-/// Забирает экспорт DLL по имени.
-fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-	// SAFETY: `name` — NUL-терминированное имя экспорта; `T` — сигнатура из C-контракта.
-	unsafe { lib.get::<T>(name) }
-		.map(|s| *s)
-		.map_err(|e| format!("в DLL нет экспорта `{}`: {e}", String::from_utf8_lossy(name)))
-}
-
-/// NUL-терминированный текст из буфера DLL (пустая строка, если буфер пуст).
-fn text_at(buf: &[i8]) -> String {
-	// SAFETY: DLL пишет NUL-терминацию при cap >= 1; буфер инициализирован нулями.
-	let ptr = buf.as_ptr() as *const c_char;
-	unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
-}
-
-/// Запускает блокирующее замыкание в отдельном потоке (вызовы DLL блокируют).
-async fn blocking<T, F>(name: &str, f: F) -> Result<T, String>
-where
-	F: FnOnce() -> Result<T, String> + Send + 'static,
-	T: Send + 'static,
-{
-	tokio::task::spawn_blocking(f)
-		.await
-		.map_err(|e| format!("{name}: задача не завершилась: {e}"))?
-}
-
-// ===== Директория и состояние (.exe, hnet.state) =====
-
-/// Директория рядом с .exe: там лежат DLL, токен и состояние.
-fn exe_dir() -> Result<PathBuf, String> {
-	std::env::current_exe()
-		.map_err(|e| format!("не удалось определить путь к .exe: {e}"))?
-		.parent()
-		.map(|p| p.to_path_buf())
-		.filter(|p| !p.as_os_str().is_empty())
-		.ok_or_else(|| "не удалось определить директорию .exe".to_owned())
-}
-
-/// Читает id наших анонсов из hnet.state (по одному на строку).
-fn read_state() -> Vec<i64> {
-	let Some(path) = exe_dir().ok().map(|d| d.join(STATE_FILE)) else {
-		return Vec::new();
-	};
-	let Ok(raw) = std::fs::read_to_string(path) else {
-		return Vec::new();
-	};
-	raw.lines().filter_map(|l| l.trim().parse().ok()).collect()
-}
-
-/// Перезаписывает hnet.state (id — по одному на строку).
-fn write_state(ids: &[i64]) {
-	let Some(path) = exe_dir().ok().map(|d| d.join(STATE_FILE)) else {
-		return;
-	};
-	let content: String = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("\n");
-	if let Err(e) = std::fs::write(path, content) {
-		warn!("hnet.state: не удалось записать: {e}");
-	}
-}
-
-// ===== Формат анонса =====
-
-/// Текст анонса: `<ник>;<IP-hex 8>-<порт-hex 4>` (например `apple;CB8DF423-0C07`).
-fn announce_text(nick: &str, addr: SocketAddr) -> String {
-	// Протокол IPv4-only: STUN возвращает IPv4-адреса.
-	let IpAddr::V4(v4) = addr.ip() else {
-		unreachable!("IPv6 в протоколе не поддерживается")
-	};
-	let ip = u32::from_be_bytes(v4.octets());
-	format!("{nick};{:08X}-{:04X}", ip, addr.port())
-}
-
-/// Разбирает анонс в `(ник, адрес)`; `None` — формат не тот.
-fn parse_announce(msg: &str) -> Option<(String, SocketAddr)> {
-	let (nick, addr) = msg.split_once(';')?;
-	let (ip_hex, port_hex) = addr.split_once('-')?;
-	let ip = u32::from_str_radix(ip_hex.trim(), 16).ok()?;
-	let port = u16::from_str_radix(port_hex.trim(), 16).ok()?;
-	Some((nick.to_owned(), SocketAddr::from((Ipv4Addr::from(ip), port))))
-}
-
-/// Проверка ника: без разделителей, которые использует формат анонса.
-fn valid_nick(nick: &str) -> bool {
-	!nick.is_empty() && !nick.chars().any(|c| c == ';' || c == '-' || c.is_whitespace())
-}
-
-/// Пакет рукопожатия: `HNET1|<ник>`.
-fn hello(nick: &str) -> String {
-	format!("{HELLO_PREFIX}{nick}")
-}
-
-// ===== Keepalive =====
-
-/// Состояние keepalive, общее для главного цикла и задачи keepalive.
-/// Захватывается на доли микросекунды; под замком — никаких await.
-#[derive(Default)]
-struct KaState {
-	/// Живое соединение с пиром: KA шлётся пиру.
-	active: bool,
-	/// Адрес пира (актуален, когда active=true; меняется при NAT-ребаундинге).
-	peer: Option<SocketAddr>,
-	/// Наша KA пиру, ещё не подтверждённая KACK (для повтора через KA_RETRY).
-	pending: Option<Instant>,
-	/// KA от пира, на которую нужно ответить KACK.
-	ack: Option<SocketAddr>,
-}
-
-// ===== STUN =====
-
-/// Внешний адрес нашего сокета (STUN Binding).
-/// Серверы пробуем по очереди; на каждый — не дольше STUN_TIMEOUT.
-///
-/// ВАЖНО: на время запроса выставляется флаг `pause` — задача-приёмник
-/// перестаёт читать сокет. STUN-клиент читает тот же сокет, и иначе они
-/// «крадут» пакеты друг у друга: ответ STUN перехватывает приёмник
-/// (→ таймаут), пакет от пира перехватывает STUN (→ потеря). Во время
-/// паузы пакеты копятся в буфере ядра и читаются после запроса —
-/// ничего не теряется.
-async fn external_address(socket: &UdpSocket, pause: &AtomicBool) -> Result<SocketAddr, String> {
-	pause.store(true, Ordering::SeqCst);
-	let result = stun_query(socket).await;
-	pause.store(false, Ordering::SeqCst);
-	result
-}
-
-/// Опрос STUN-серверов по очереди (на каждый — не дольше STUN_TIMEOUT;
-/// первый не ответил/недоступен — идём дальше).
-async fn stun_query(socket: &UdpSocket) -> Result<SocketAddr, String> {
-	let mut last_err = "STUN: ни один сервер не подошёл".to_owned();
-	for name in STUN_SERVERS {
-		let Some(server) = name
-			.to_socket_addrs()
-			.ok()
-			.and_then(|mut addrs| addrs.find(|a| a.is_ipv4()))
-		else {
-			last_err = format!("STUN: для `{name}` нет IPv4-адреса");
-			continue;
-		};
-		let mut client = StunClient::new(server);
-		client.set_timeout(STUN_TIMEOUT);
-		match client.query_external_address_async(socket).await {
-			Ok(addr) => return Ok(addr),
-			Err(e) => last_err = format!("STUN `{name}`: {e}"),
-		}
-	}
-	Err(last_err)
-}
-
-// ===== Операции с анонсами =====
-
-/// Удаляет наш анонс из чата и убирает его id из hnet.state.
-/// При ошибке id остаётся в state — при следующем запуске повторим.
-async fn drop_announce(link: &VkLink, id: i64) -> bool {
-	match link.delete(id).await {
-		Ok(()) => {
-			say!("delete: анонс {id} удалён из чата");
-			let mut ids = read_state();
-			ids.retain(|x| *x != id);
-			write_state(&ids);
-			true
-		}
-		Err(e) => {
-			warn!("delete: анонс {id} не удалён: {e} (id останется в hnet.state)");
-			false
-		}
-	}
-}
-
-/// Отправляет анонс `<ник>;<адрес>` и сохраняет его id в hnet.state.
-async fn announce_and_save(link: &VkLink, nick: &str, addr: SocketAddr) -> Result<i64, String> {
-	let text = announce_text(nick, addr);
-	let id = link.announce(&text).await?;
-	say!("announce: `{text}` → id {id}");
-	let mut ids = read_state();
-	ids.push(id);
-	write_state(&ids);
-	Ok(id)
-}
+use announce::{announce_and_save, drop_announce, hello, parse_announce, valid_nick};
+use config::{
+	DEAD_TIMEOUT, HELLO_PREFIX, KA_TXT, KACK_TXT, KEEPALIVE_EVERY, KEEPALIVE_TARGETS,
+	MAX_CHAT_BYTES, PUNCH_EVERY, PUNCH_TIMEOUT, RECV_ERR_LOG_EVERY, STUN_RECHECK, VK_POLL,
+};
+use ka::{KaState, spawn_ka_task};
+use state::read_state;
+use stun::external_address;
+use vk::load_link;
 
 // ===== main =====
 
@@ -525,68 +207,16 @@ async fn run(my_nick: &str, target: &str) -> Result<(), String> {
 	// Общее состояние keepalive (главный цикл ↔ задача keepalive).
 	let ka_state = Arc::new(Mutex::new(KaState::default()));
 
-	// Задача keepalive: KA пиру каждые 10 с + повтор через KA_RETRY без KACK
-	// + KACK-ответы на KA от пира. Отдельная задача с собственным таймером —
-	// KA не задерживается, пока главный цикл ждёт VK-опрос или STUN
-	// (блокирующие вызовы DLL): у KA приоритет. Под замком — никаких await.
-	{
-		let socket_ka = socket.clone();
-		let ka = ka_state.clone();
-		tokio::spawn(async move {
-			let mut next_ka = Instant::now();
-			loop {
-				tokio::time::sleep(Duration::from_millis(250)).await;
-				let now = Instant::now();
-
-				// 1) KACK на KA от пира — отправляем сразу, не дожидаясь
-				//    главного цикла.
-				let ack_to = ka.lock().unwrap().ack.take();
-				if let Some(to) = ack_to {
-					if let Err(e) = socket_ka.send_to(KACK_TXT.as_bytes(), to).await {
-						warn!("KACK → {to}: {e}");
-					}
-				}
-
-				// 2) KA пиру: по расписанию (каждые 10 с) или повтор через
-				//    KA_RETRY, если предыдущая KA не подтверждена KACK.
-				let (active, peer, retry) = {
-					let st = ka.lock().unwrap();
-					(
-						st.active,
-						st.peer,
-						st.pending.is_some_and(|t| t.elapsed() >= KA_RETRY),
-					)
-				};
-				if !active {
-					next_ka = now; // соединение умерло/ещё не установлено
-					continue;
-				}
-				let Some(peer) = peer else {
-					next_ka = now;
-					continue;
-				};
-				if now >= next_ka || retry {
-					ka.lock().unwrap().pending = Some(now);
-					next_ka = now + KEEPALIVE_EVERY;
-					if let Err(e) = socket_ka.send_to(KA_TXT.as_bytes(), peer).await {
-						warn!("KA → {peer}: {e}");
-					}
-				}
-			}
-		});
-	}
+	// Задача keepalive (KA пиру + KACK-ответы): отдельная задача со своим
+	// таймером — VK/STUN её не задерживают. Подробнее — ka.rs.
+	spawn_ka_task(socket.clone(), ka_state.clone());
 
 	// Сброс keepalive: KA-задача перестаёт слать KA. Вызывается при провале
 	// пробивания и при детекции мёртвого соединения — иначе KA-задача
 	// продолжала бы слать KA по устаревшему адресу.
 	let ka_reset = {
 		let ka = ka_state.clone();
-		move || {
-			let mut st = ka.lock().unwrap();
-			st.active = false;
-			st.peer = None;
-			st.pending = None;
-		}
+		move || ka.lock().unwrap().reset()
 	};
 
 	// Чат: строки из stdin → пир. EOF (Ctrl+Z в Windows-консоли) закрывает
