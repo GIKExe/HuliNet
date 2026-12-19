@@ -9,3 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 libloading = "0.9.1"
+
+#    Compiling windows-link v0.2.1
+#    Compiling libloading v0.9.1                                                                                                               
+#    Compiling hulinet-core v0.1.0 (D:\Project\HuliNet\core)    

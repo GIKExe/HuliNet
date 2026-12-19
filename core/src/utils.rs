@@ -2,6 +2,8 @@ use std::error::Error;
 use std::net::{UdpSocket, ToSocketAddrs, SocketAddr};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
+use libloading::Library;
+
 
 pub fn use_stun(
     socket: &mut UdpSocket,
@@ -77,4 +79,11 @@ pub fn use_stun(
     }
 
     Err("die".into())
+}
+
+
+pub fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
+	unsafe { lib.get::<T>(name) }
+		.map(|s| *s)
+		.map_err(|e| format!("в DLL нет экспорта `{}`: {e}", String::from_utf8_lossy(name)))
 }

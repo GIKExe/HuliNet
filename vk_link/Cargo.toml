@@ -8,3 +8,4 @@ name = "hnet"
 crate-type = ["cdylib"]
 
 [dependencies]
+minreq = { version = "2.14.1", features = ["https-native"] }
