@@ -8,3 +8,4 @@ name = "hnet"
 path = "src/main.rs"
 
 [dependencies]
+libloading = "0.9.1"
