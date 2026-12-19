@@ -1,2 +1,6 @@
 */target/*
-*.lock
+
+*.exe
+*.so
+*.dll
+*.bin
