@@ -1,15 +1,39 @@
-use std::{fs, net::UdpSocket, thread::sleep, time::Duration};
+use std::{error::Error, net::Ipv4Addr, thread::sleep, time::Duration};
+
+use crate::adapter::Adapter;
+
 
 mod utils; 
-use utils::use_stun;
-mod link;
+// mod link;
 mod adapter;
-use adapter::Adapter;
+// use adapter::Adapter;
 
 const STUNS_PATH: &str = "stuns.txt";
 
 
+fn app() -> Result<(), Box<dyn Error>> {
+	let adapter = Adapter::new()?;
+	let handle = adapter.create_adapter("penis-tun", None, None)?;
+	println!("Адаптер создан");
+	let luid = adapter.get_adapter_luid(handle)?;
+	println!("Получен Luid: {luid}");
+	let ip = Ipv4Addr::new(10, 0, 0, 1);
+	let prefix_len = 24;
+	adapter.set_adapter_ipv4(luid, ip, prefix_len)?;
+	println!("Установлен {ip}/{prefix_len} для адаптера");
+	let session_handle = adapter.start_session(handle, 0x400000)?;
+	println!("Сессия адаптера запущена");
+	sleep(Duration::from_secs(30));
+	Ok(())
+}
+
 fn main() {
+
+	match app() {
+		Ok(()) => {},
+		Err(e) => println!("Ошибка: {e}")
+	}
+
 	// // Чтение файла стан серверов
 	// let mut stuns: Vec<String> = match fs::read_to_string(STUNS_PATH) {
 	// 	Ok(path) => path,
@@ -48,15 +72,4 @@ fn main() {
 	// 	Err(e) => return println!("Ошибка при обращении: {e}")
 	// };
 	// println!("Результат из библиотеки: {x:?}");
-
-	// Чтение библиотеки WinTun
-	print!("\n");
-	let adapter = match Adapter::new("HuliNet") {
-		Ok(x) => x,
-		Err(e) => return println!("Ошибка адаптера: {e}")
-	};
-
-	println!("WinTun прочитан!");
-	sleep(Duration::from_mins(1));
-
 }
