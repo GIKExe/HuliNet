@@ -72,15 +72,21 @@ impl AdapterABI {
 
 pub struct Adapter {
 	abi: AdapterABI,
+	adapter_handle: Option<AdapterHandle>,
+	session_handle: Option<SessionHandle>,
 }
 
 impl Adapter {
-	pub fn new() -> Result<Self, Box<dyn Error>> {
+	pub fn new(name: &str, ip: Ipv4Addr, prefix_len: u8) -> Result<Self, Box<dyn Error>> {
 		let abi = AdapterABI::load(LIB_PATH)?;
-		Ok(Self { abi })
+		let mut adapter = Self { abi, adapter_handle: None, session_handle: None };
+		adapter.create_adapter(name, None, None)?;
+		adapter.start_session(0x400000)?;
+		adapter.set_adapter_ipv4(ip, prefix_len)?;
+		Ok(adapter)
 	}
 
-	pub fn create_adapter(&self, name: &str, desc: Option<&str>, guid: Option<GUID>) -> Result<AdapterHandle, Box<dyn Error>>{
+	fn create_adapter(&mut self, name: &str, desc: Option<&str>, guid: Option<GUID>) -> Result<(), Box<dyn Error>>{
 		let name = to_wide(name);
 
 		let desc = desc.map(to_wide);
@@ -94,10 +100,27 @@ impl Adapter {
 		if result.is_null() {
 			return Err(io::Error::last_os_error().into());
 		}
-		Ok(result)
+		self.adapter_handle = Some(result);
+		Ok(())
 	}
 
-	pub fn get_adapter_luid(&self, handle: AdapterHandle) -> Result<u64, Box<dyn Error>> {
+	fn start_session(&mut self, capacity: u64) -> Result<(), Box<dyn Error>> {
+		let handle = self.adapter_handle.ok_or("adapter_handle не определён")?;
+		if capacity < 0x20000 || capacity > 0x4000000 {
+			return Err("объём кольцевого буфера (capacity) должен быть от 0x20000 до 0x4000000".into());
+		}
+		let result = unsafe {
+			(self.abi.start_session)(handle, capacity)
+		};
+		if result.is_null() {
+			return Err(io::Error::last_os_error().into());
+		}
+		self.session_handle = Some(result);
+		Ok(())
+	}
+
+	fn get_adapter_luid(&self) -> Result<u64, Box<dyn Error>> {
+		let handle = self.adapter_handle.ok_or("adapter_handle не определён")?;
 		let mut luid = LUID::default();
 
 		unsafe {
@@ -111,20 +134,8 @@ impl Adapter {
 		Ok(luid.0)
 	}
 
-	pub fn start_session(&self, handle: AdapterHandle, capacity: u64) -> Result<SessionHandle, Box<dyn Error>> {
-		if capacity < 0x20000 || capacity > 0x4000000 {
-			return Err("объём кольцевого буфера (capacity) должен быть от 0x20000 до 0x4000000".into());
-		}
-		let result = unsafe {
-			(self.abi.start_session)(handle, capacity)
-		};
-		if result.is_null() {
-			return Err(io::Error::last_os_error().into());
-		}
-		Ok(result)
-	}
-
-	pub fn set_adapter_ipv4(&self, luid: u64, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Box<dyn Error>> {
+	fn set_adapter_ipv4(&self, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Box<dyn Error>> {
+		let luid = self.get_adapter_luid()?;
 		unsafe {
 			let mut row = std::mem::zeroed();
 			InitializeUnicastIpAddressEntry(&mut row);
@@ -136,7 +147,8 @@ impl Adapter {
 			row.DadState = IpDadStatePreferred;
 
 			let status = CreateUnicastIpAddressEntry(&row);
-			if status != NO_ERROR && status != ERROR_OBJECT_ALREADY_EXISTS {
+			// проверку на ERROR_OBJECT_ALREADY_EXISTS
+			if status != NO_ERROR {
 				return Err(io::Error::from_raw_os_error(status as i32).into());
 			}
 		}

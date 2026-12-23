@@ -6,29 +6,21 @@ use crate::adapter::Adapter;
 mod utils; 
 // mod link;
 mod adapter;
-// use adapter::Adapter;
 
 const STUNS_PATH: &str = "stuns.txt";
 
 
 fn app() -> Result<(), Box<dyn Error>> {
-	let adapter = Adapter::new()?;
-	let handle = adapter.create_adapter("penis-tun", None, None)?;
-	println!("Адаптер создан");
-	let luid = adapter.get_adapter_luid(handle)?;
-	println!("Получен Luid: {luid}");
-	let ip = Ipv4Addr::new(10, 0, 0, 1);
-	let prefix_len = 24;
-	adapter.set_adapter_ipv4(luid, ip, prefix_len)?;
-	println!("Установлен {ip}/{prefix_len} для адаптера");
-	let session_handle = adapter.start_session(handle, 0x400000)?;
-	println!("Сессия адаптера запущена");
-	sleep(Duration::from_secs(30));
+	let adapter = Adapter::new(
+		"norm-tun",
+		Ipv4Addr::new(10, 11, 12, 13),
+		8)?;
+	println!("Адаптер создан!");
+	sleep(Duration::from_mins(1));
 	Ok(())
 }
 
 fn main() {
-
 	match app() {
 		Ok(()) => {},
 		Err(e) => println!("Ошибка: {e}")
