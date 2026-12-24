@@ -1,22 +1,28 @@
 use std::{error::Error, net::Ipv4Addr, thread::sleep, time::Duration};
 
-use crate::adapter::Adapter;
+use crate::{adapter::Adapter, link::Link};
 
 
 mod utils; 
-// mod link;
+mod link;
 mod adapter;
 
 const STUNS_PATH: &str = "stuns.txt";
 
 
 fn app() -> Result<(), Box<dyn Error>> {
-	let adapter = Adapter::new(
-		"norm-tun",
-		Ipv4Addr::new(10, 11, 12, 13),
-		8)?;
-	println!("Адаптер создан!");
-	sleep(Duration::from_mins(1));
+	println!("Запуск");
+	let mut link = Link::new()?;
+	println!("Вызов функции");
+	let x = link.send("azu")?;
+	println!("Число на выходе: {x}");
+	
+	// let adapter = Adapter::new(
+	// 	"norm-tun",
+	// 	Ipv4Addr::new(10, 11, 12, 13),
+	// 	8)?;
+	// println!("Адаптер создан!");
+	// sleep(Duration::from_mins(1));
 	Ok(())
 }
 
@@ -50,13 +56,6 @@ fn main() {
 	// 	};
 	// 	println!("Ответ сервера: {addr}\n");
 	// }
-
-	// // Чтение библиотеки link
-	// print!("\n");
-	// let (link, _lib) = match link_abi::load_lib() {
-	// 	Ok(x) => x,
-	// 	Err(e) => return println!("Ошибка при загрузке библиотеки: {e}")
-	// };
 
 	// // Проверка библиотеки
 	// let x = match link.add(5, 5) {
