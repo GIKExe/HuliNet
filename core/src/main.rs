@@ -43,6 +43,12 @@ fn app() -> Result<(), Box<dyn Error>> {
 	println!("Вызов функции");
 	let x = link.send("aaa")?;
 	println!("Число на выходе: {x}");
+	if x > 0 {
+		println!("Удаление сообщения через 1 сек");
+		sleep(Duration::from_secs(1));
+		link.delete(x)?;
+		println!("Сообщение удалено");
+	}
 	
 	// let adapter = Adapter::new(
 	// 	"norm-tun",

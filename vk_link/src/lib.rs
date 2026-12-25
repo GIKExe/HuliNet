@@ -22,7 +22,7 @@ fn token() -> Result<&'static str, Box<dyn Error>> {
 
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hnet_send(text: *const c_char, buf: *mut c_char, len: i32) -> i32 {
+pub extern "C" fn hnet_send(text: *const c_char, buf: *mut c_char, len: i32) -> i64 {
 	match send(read_text(text).as_str()) {
 		Ok(v) => v,
 		Err(e) => {
@@ -44,7 +44,7 @@ pub extern "C" fn hnet_find(text: *const c_char, buf: *mut c_char, len: i32) -> 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hnet_delete(id: i32, buf: *mut c_char, len: i32) -> i32 {
+pub extern "C" fn hnet_delete(id: i64, buf: *mut c_char, len: i32) -> i32 {
 	match delete(id) {
 		Ok(v) => v,
 		Err(e) => {
@@ -119,6 +119,37 @@ fn find(text: &str) -> Result<i32, Box<dyn Error>> {
 }
 
 fn delete(id: i64) -> Result<i32, Box<dyn Error>> {
+	let body = [
+		("peer_id", CHAT_PEER_ID.to_string()),
+		("conversation_message_ids", id.to_string()),
+		("delete_for_all", "1".to_string()),
+		("access_token", token()?.to_string()),
+		("v", "5.199".to_string()),
+		("random_id", random().to_string()),
+	]
+	.iter()
+	.map(|(key, value)| format!("{}={}", urlencoding::encode(key), urlencoding::encode(value)))
+	.collect::<Vec<_>>()
+	.join("&");
+
+	let response = minreq::post("https://api.vk.com/method/messages.delete")
+		.with_header("Content-Type", "application/x-www-form-urlencoded")
+		.with_body(body)
+		.with_timeout(10)
+		.send()?;
+
+	if response.status_code != 200 {
+		return Err(format!("VK API вернул HTTP {}", response.status_code).into());
+	}
+
+	let json: serde_json::Value = serde_json::from_str(response.as_str()?)?;
+
+	if let Some(error) = json.get("error") {
+		let code = error.get("error_code").and_then(|v| v.as_i64()).unwrap_or_default();
+		let msg = error.get("error_msg").and_then(|v| v.as_str()).unwrap_or("неизвестная ошибка");
+		return Err(format!("ошибка VK (код {code}): {msg}").into());
+	}
+
 	Ok(0)
 }
 

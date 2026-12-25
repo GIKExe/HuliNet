@@ -40,7 +40,7 @@ impl Link {
 		Ok(Self { abi, buf: [0; BUFFER_SIZE] })
 	}
 
-	pub fn send(&mut self, text: &str) -> Result<u32, Box<dyn Error>> {
+	pub fn send(&mut self, text: &str) -> Result<i64, Box<dyn Error>> {
 		self.buf[0] = 0;
 		let text = CString::new(text)?;
 		let result = unsafe {
@@ -49,7 +49,17 @@ impl Link {
 		if result < 0 {
 			return Err(self.read_error().into());
 		}
-		Ok(result as u32)
+		Ok(result)
+	}
+
+	pub fn delete(&mut self, id: i64) -> Result<(), Box<dyn Error>> {
+		let result = unsafe {
+			(self.abi.delete)(id, self.buf.as_mut_ptr(), BUFFER_SIZE as i32)
+		};
+		if result < 0 {
+			return Err(self.read_error().into());
+		}
+		Ok(())
 	}
 
 	fn read_error(&self) -> String {
