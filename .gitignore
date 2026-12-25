@@ -4,3 +4,5 @@
 *.so
 *.dll
 *.bin
+
+*.token

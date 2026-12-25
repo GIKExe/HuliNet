@@ -9,9 +9,9 @@ const BUFFER_SIZE: usize = 512;
 
 struct LinkABI {
 	lib: Library,
-	send: unsafe extern "C" fn(text: *const c_char, buf: *mut c_char, len: i32) -> i32,
+	send: unsafe extern "C" fn(text: *const c_char, buf: *mut c_char, len: i32) -> i64,
 	find: unsafe extern "C" fn(text: *const c_char, buf: *mut c_char, len: i32) -> i32,
-	delete: unsafe extern "C" fn(id: i32, buf: *mut c_char, len: i32) -> i32
+	delete: unsafe extern "C" fn(id: i64, buf: *mut c_char, len: i32) -> i32
 }
 
 impl LinkABI {
