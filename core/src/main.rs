@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv6Addr};
 use std::{error::Error, net::Ipv4Addr, thread::sleep, time::Duration};
 use std::fmt::Write;
 
@@ -37,28 +38,53 @@ fn app() -> Result<(), Box<dyn Error>> {
 	// 	println!("Ответ сервера: {addr}\n");
 	// }
 
-	// println!("Запуск");
-	// let mut link = Link::new()?;
-	// println!("Вызов функции");
-	// let x = link.send("azu")?;
-	// println!("Число на выходе: {x}");
+	println!("Запуск");
+	let mut link = Link::new()?;
+	println!("Вызов функции");
+	let x = link.send("aaa")?;
+	println!("Число на выходе: {x}");
 	
-	let adapter = Adapter::new(
-		"norm-tun",
-		Ipv4Addr::new(10, 11, 12, 13),
-		8)?;
-	println!("Адаптер создан!");
-	let mut counter = 0u32;
-	loop {
-		let data = adapter.recive_packet()?;
-		counter += 1;
-		println!("\n Пакет: {counter}. Размер: {}\n", data.len());
-		println!("{}", format_wireshark_dump(&data));
-	}
-	// sleep(Duration::from_mins(1));
-	// Ok(())
+	// let adapter = Adapter::new(
+	// 	"norm-tun",
+	// 	Ipv4Addr::new(10, 11, 12, 13),
+	// 	8)?;
+	// println!("Адаптер создан!");
+	// let mut counter = 0u32;
+	// loop {
+	// 	let data = adapter.recv()?;
+	// 	counter += 1;
+	// 	println!("\n Пакет: {counter}. Размер: {}\n", data.len());
+	// 	match parse_packet(&data) {
+	// 		Ok(v) => println!("{v}"),
+	// 		Err(_) => {},
+	// 	};
+	// 	println!("{}", format_wireshark_dump(&data));
+	// }
+	
+	Ok(())
 }
 
+fn parse_packet(data: &[u8]) -> Result<String, Box<dyn Error>> {
+	let version = (data[0] >> 4) & 15;
+	let src: IpAddr;
+	let dst: IpAddr;
+	match version {
+		4 => {
+			let bytes: [u8; 4] = data[12..16].try_into()?; 
+			src = IpAddr::V4(Ipv4Addr::from(bytes));
+			let bytes: [u8; 4] = data[16..20].try_into()?; 
+			dst = IpAddr::V4(Ipv4Addr::from(bytes));
+		},
+		6 => {
+			let bytes: [u8; 16] = data[8..24].try_into()?;
+			src = IpAddr::V6(Ipv6Addr::from(bytes));
+			let bytes: [u8; 16] = data[24..40].try_into()?;
+			dst = IpAddr::V6(Ipv6Addr::from(bytes));
+		},
+		_ => return Err("Неверная версия IP".into())
+	}
+	Ok(format!("Версия: Ipv{version}\nОткуда: {src}\nКуда: {dst}"))
+}
 
 fn format_wireshark_dump(bytes: &[u8]) -> String {
 	let mut out = String::new();

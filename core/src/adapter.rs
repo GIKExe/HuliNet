@@ -85,6 +85,18 @@ struct AdapterABI {
 		handle: SessionHandle,
 		packet: *const u8,
 	),
+
+	// WintunAllocateSendPacket
+	allocate_send_packet: unsafe extern "system" fn(
+		handle: SessionHandle,
+		packet_size: u16,
+	) -> *mut u8,
+
+	// WintunSendPacket
+	send_packet: unsafe extern "system" fn(
+		handle: SessionHandle,
+		packet: *const u8,
+	),
 }
 
 impl AdapterABI {
@@ -102,6 +114,10 @@ impl AdapterABI {
 			get_read_wait_event: sym(&lib, "WintunGetReadWaitEvent")?,
 			recive_packet: sym(&lib, "WintunReceivePacket")?,
 			release_receive_packet: sym(&lib, "WintunReleaseReceivePacket")?,
+
+			// для отправки пакетов
+			allocate_send_packet: sym(&lib, "WintunAllocateSendPacket")?,
+			send_packet: sym(&lib, "WintunSendPacket")?,
 
 			lib
 		};
@@ -174,7 +190,7 @@ impl Adapter {
 	}
 
 	fn get_read_wait_event(&self) -> Result<EventHandle, Box<dyn Error>> {
-		let handle: *mut c_void = self.session_handle.ok_or("session_handle не определён")?;
+		let handle= self.session_handle.ok_or("session_handle не определён")?;
 		let result = unsafe {
 			(self.abi.get_read_wait_event)(handle)
 		};
@@ -184,16 +200,8 @@ impl Adapter {
 		Ok(result) 
 	}
 
-	fn release_receive_packet(&self, packet: *const u8) -> Result<(), Box<dyn Error>>{
-		let handle: *mut c_void = self.session_handle.ok_or("session_handle не определён")?;
-		unsafe {
-			(self.abi.release_receive_packet)(handle, packet)
-		};
-		Ok(())
-	}
-
-	pub fn recive_packet(&self) -> Result<Vec<u8>, Box<dyn Error>> {
-		let handle: *mut c_void = self.session_handle.ok_or("session_handle не определён")?;
+	pub fn recv(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+		let handle = self.session_handle.ok_or("session_handle не определён")?;
 		let wait_event = self.get_read_wait_event()?;
 		loop {
 			let mut packet_size = 0u32;
@@ -205,7 +213,9 @@ impl Adapter {
 				let data = unsafe {
 					slice::from_raw_parts(ptr, packet_size as usize).to_vec()
 				};
-				self.release_receive_packet(ptr)?;
+				unsafe {
+					(self.abi.release_receive_packet)(handle, ptr)
+				};
 				return Ok(data);
 			}
 
@@ -215,6 +225,27 @@ impl Adapter {
 			}
 			unsafe { WaitForSingleObject(wait_event, u32::MAX) };
 		}
+	}
+
+	pub fn send(&self, data: Vec<u8>) -> Result<(), Box<dyn Error>> {
+		let handle = self.session_handle.ok_or("session_handle не определён")?;
+		let size = data.len();
+		if size > u16::MAX.into() {
+			return Err("Слишком большой пакет".into());
+		}
+		let ptr = unsafe {
+			(self.abi.allocate_send_packet)(handle, size as u16)
+		};
+		if ptr.is_null() {
+			return Err(io::Error::last_os_error().into());
+		}
+		unsafe {
+			ptr::copy_nonoverlapping(data.as_ptr(), ptr, size);
+		}
+		unsafe {
+			(self.abi.send_packet)(handle, ptr)
+		};
+		Ok(())
 	}
 
 	fn set_adapter_ipv4(&self, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Box<dyn Error>> {
