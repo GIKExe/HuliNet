@@ -8,6 +8,12 @@ name = "hnet"
 crate-type = ["cdylib"]
 
 [dependencies]
-minreq = { version = "2.14.1", features = ["https-rustls", "urlencoding"] }
+minreq = { version = "2.14.1", features = ["https-native", "urlencoding"] }
 serde_json = "1"
 urlencoding = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

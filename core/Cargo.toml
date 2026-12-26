@@ -9,5 +9,9 @@ path = "src/main.rs"
 
 [dependencies]
 libloading = "0.9.1"
-tokio = { version = "1.55.0", features = ["full"] }
-tun-rs = { version = "2", features = ["async"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

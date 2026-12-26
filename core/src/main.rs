@@ -1,19 +1,58 @@
 mod link;
 mod utils;
+mod wintun;
 
 use std::error::Error;
-use std::io::Write;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{ErrorKind, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
-use tokio::time::{interval, sleep, timeout};
-use tun_rs::{AsyncDevice, DeviceBuilder};
-
 use crate::link::Link;
+use crate::wintun::Device as WintunDevice;
+
+// Локальное время для меток лога: Windows API (Kernel32), без внешних зависимостей
+#[repr(C)]
+#[allow(dead_code)]
+struct WinSystemTime {
+	year: u16,
+	month: u16,
+	day_of_week: u16,
+	day: u16,
+	hour: u16,
+	minute: u16,
+	second: u16,
+	millis: u16,
+}
+
+#[link(name = "Kernel32")]
+unsafe extern "system" {
+	fn GetLocalTime(time: *mut WinSystemTime);
+}
+
+// Метка времени «ЧЧ:ММ:СС.ммм» — префикс каждой строки лога
+fn timestamp() -> String {
+	let mut time: WinSystemTime = unsafe { std::mem::zeroed() };
+	unsafe {
+		GetLocalTime(&mut time);
+	}
+	format!("{:02}:{:02}:{:02}.{:03}", time.hour, time.minute, time.second, time.millis)
+}
+
+// Весь вывод лога печатаем с меткой времени
+macro_rules! log {
+	($($arg:tt)*) => {
+		println!("[{}] {}", timestamp(), format!($($arg)*))
+	};
+}
+
+macro_rules! log_err {
+	($($arg:tt)*) => {
+		eprintln!("[{}] {}", timestamp(), format!($($arg)*))
+	};
+}
 
 const NICK_FILE: &str = "nick.txt";
 const STUNS_PATH: &str = "stuns.txt";
@@ -42,25 +81,24 @@ const RECONNECT_AFTER_MS: u64 = 15_000;
 // Периодичность вывода адресов во время установленного соединения
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
-#[tokio::main]
-async fn main() {
-	match run().await {
+fn main() {
+	match run() {
 		Ok(()) => {},
-		Err(e) => println!("Ошибка: {e}"),
+		Err(e) => log_err!("Ошибка: {e}"),
 	}
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<(), Box<dyn Error>> {
 	// 1) Ник (a): берём из файла или спрашиваем и сохраняем
 	let nick_a = match read_nick_file() {
 		Some(nick) => {
-			println!("Ник (a): {nick} (файл {NICK_FILE})");
+			log!("Ник (a): {nick} (файл {NICK_FILE})");
 			nick
 		},
 		None => {
 			let nick = prompt_nick("Введите ваш ник (a) — от 4 до 16 символов: ");
 			if let Err(e) = std::fs::write(NICK_FILE, &nick) {
-				eprintln!("Не удалось сохранить ник в {NICK_FILE}: {e}");
+				log_err!("Не удалось сохранить ник в {NICK_FILE}: {e}");
 			}
 			nick
 		},
@@ -71,82 +109,83 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
 	let tun_a = tun_ip(&nick_a);
 	let tun_b = tun_ip(&nick_b);
-	println!("Адрес адаптера (a): {tun_a}/{TUN_PREFIX}");
-	println!("Адрес адаптера (b): {tun_b}/{TUN_PREFIX}");
+	log!("Адрес адаптера (a): {tun_a}/{TUN_PREFIX}");
+	log!("Адрес адаптера (b): {tun_b}/{TUN_PREFIX}");
 
 	// Адаптер wintun создаётся один раз и переживает переподключения
-	let tun = Arc::new(
-		DeviceBuilder::new()
-			.name(TUN_NAME)
-			.ipv4(tun_a, TUN_PREFIX, None)
-			.build_async()?
-	);
-	println!("Адаптер {TUN_NAME} создан с адресом {tun_a}");
+	let tun = WintunDevice::new(TUN_NAME, tun_a, TUN_PREFIX)?;
+	log!("Адаптер {TUN_NAME} создан с адресом {tun_a}");
+
+	// Сокет и адрес (b) установленного соединения; wintun-поток
+	// пересылает в него пакеты, пока соединение установлено
+	let peer: Arc<Mutex<Option<(UdpSocket, SocketAddr)>>> = Arc::new(Mutex::new(None));
+	let peer_for_tun = peer.clone();
+	let tun_for_forwarder = tun.clone();
+	thread::spawn(move || wintun_forwarder(tun_for_forwarder, peer_for_tun, tun_b));
 
 	loop {
 		// На каждую попытку подключения — новый сокет
-		let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-		println!("UDP-сокет: {}", socket.local_addr()?);
+		let socket = UdpSocket::bind("0.0.0.0:0")?;
+		log!("UDP-сокет: {}", socket.local_addr()?);
 
 		// Один раз спрашиваем у STUN свой публичный адрес
-		let public = match find_public_addr(&socket).await {
+		let public = match find_public_addr(&socket) {
 			Ok(public) => {
-				println!("Публичный адрес: {public}");
+				log!("Публичный адрес: {public}");
 				public
 			},
 			Err(e) => {
-				println!("STUN не ответил: {e} — повторяем попытку");
+				log!("STUN не ответил: {e} — повторяем попытку");
 				continue;
 			},
 		};
 
 		// Оповещение в чат: "ник;ip:port"
-		let ann_id = announce(&nick_a, public).await?;
+		let ann_id = announce(&nick_a, public)?;
 
 		// Удаляем прошлые анонсы по сохранённым id; в файле остаётся
 		// новый анонс и те, которые не удалось удалить
 		let mut ids = vec![ann_id];
-		ids.extend(delete_announcements(read_ann_file()).await);
+		ids.extend(delete_announcements(read_ann_file()));
 		write_ann_file(&ids);
 
 		// Раз в 10 секунд шлём UDP-пакеты в интернет, чтобы наш порт не менялся
-		let keepalive = {
-			let socket = socket.clone();
-			tokio::spawn(async move {
-				loop {
-					sleep(KEEPALIVE_INTERVAL).await;
-					if socket.send_to(b"keepalive", KEEPALIVE_TARGET).await.is_err() {
-						break;
-					}
-				}
-			})
-		};
+		let keepalive_shutdown = Arc::new(AtomicBool::new(false));
+		let keepalive = spawn_keepalive(socket.try_clone()?, keepalive_shutdown.clone());
 
 		// Параллельно ищем в чате ник (b) раз в 2 секунды
-		let (tx, mut rx) = mpsc::channel(1);
-		let search = tokio::spawn(search_chat(nick_b.clone(), tx));
+		let (tx, rx) = std::sync::mpsc::channel();
+		let nick_for_search = nick_b.clone();
+		thread::spawn(move || search_chat(nick_for_search, tx));
 
-		let Some(b_addr) = rx.recv().await else {
-			search.abort();
-			keepalive.abort();
-			return Err("поиск (b) прерван".into());
+		let b_addr = match rx.recv() {
+			Ok(addr) => addr,
+			Err(_) => {
+				stop(&keepalive_shutdown, keepalive);
+				return Err("поиск (b) прерван".into());
+			},
 		};
-		search.abort();
-		println!("Сообщение (b) найдено: {b_addr}");
+		log!("Сообщение (b) найдено: {b_addr}");
 
 		// Пытаемся подключиться: активная отправка пакетов 10-15 секунд.
 		// Не получилось — пересоздаём сокет и повторяем процедуру
-		if let Err(e) = connect_phase(&socket, b_addr).await {
-			println!("{e} — пересоздаём сокет и повторяем процедуру");
-			keepalive.abort();
+		if let Err(e) = connect_phase(&socket, b_addr) {
+			log!("{e} — пересоздаём сокет и повторяем процедуру");
+			stop(&keepalive_shutdown, keepalive);
 			continue;
 		}
 
 		// Соединение установлено
-		established(socket, tun.clone(), nick_a.clone(), tun_a, public, nick_b.clone(), tun_b, b_addr).await;
-		println!("Переподключение...");
-		keepalive.abort();
+		established(socket, &peer, nick_a.clone(), tun.clone(), tun_a, public, nick_b.clone(), tun_b, b_addr);
+		log!("Переподключение...");
+		stop(&keepalive_shutdown, keepalive);
 	}
+}
+
+// Останавливаем поток и ждём его завершения
+fn stop(shutdown: &AtomicBool, handle: JoinHandle<()>) {
+	shutdown.store(true, Ordering::Relaxed);
+	let _ = handle.join();
 }
 
 // Ник: от 4 до 16 символов, без пробелов и точки с запятой
@@ -238,13 +277,13 @@ fn stun_servers() -> Vec<String> {
 	stuns
 }
 
-async fn find_public_addr(socket: &UdpSocket) -> Result<SocketAddr, Box<dyn Error>> {
+fn find_public_addr(socket: &UdpSocket) -> Result<SocketAddr, Box<dyn Error>> {
 	let mut last_error = None;
 	for server in stun_servers() {
-		match stun_query(socket, &server).await {
+		match stun_query(socket, &server) {
 			Ok(addr) => return Ok(addr),
 			Err(e) => {
-				println!("STUN {server}: {e}");
+				log!("STUN {server}: {e}");
 				last_error = Some(e);
 			},
 		}
@@ -253,7 +292,7 @@ async fn find_public_addr(socket: &UdpSocket) -> Result<SocketAddr, Box<dyn Erro
 }
 
 // Один STUN-запрос (Binding Request) и разбор ответа (RFC 5389)
-async fn stun_query(socket: &UdpSocket, server: &str) -> Result<SocketAddr, Box<dyn Error>> {
+fn stun_query(socket: &UdpSocket, server: &str) -> Result<SocketAddr, Box<dyn Error>> {
 	let mut tid = [0u8; 12];
 	tid[..8].copy_from_slice(&now_millis().to_ne_bytes());
 	tid[8..].copy_from_slice(&std::process::id().to_ne_bytes());
@@ -264,12 +303,19 @@ async fn stun_query(socket: &UdpSocket, server: &str) -> Result<SocketAddr, Box<
 	req[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]); // magic cookie
 	req[8..20].copy_from_slice(&tid);                    // transaction id
 
-	socket.send_to(&req, server).await?;
+	socket.send_to(&req, server)?;
 
+	socket.set_read_timeout(Some(Duration::from_secs(5)))?;
 	let mut buf = [0u8; 1024];
-	let n = timeout(Duration::from_secs(5), socket.recv(&mut buf))
-		.await
-		.map_err(|_| "таймаут ожидания ответа STUN")??;
+	// На Windows истечение read-таймаута даёт 10060 (TimedOut),
+	// на Unix — WouldBlock; в обоих случаях это «ответа нет»
+	let n = match socket.recv(&mut buf) {
+		Ok(n) => n,
+		Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+			return Err("таймаут ожидания ответа STUN".into());
+		},
+		Err(e) => return Err(e.into()),
+	};
 
 	if n < 20 || buf[0] != 0x01 {
 		return Err("некорректный ответ STUN".into());
@@ -336,14 +382,10 @@ async fn stun_query(socket: &UdpSocket, server: &str) -> Result<SocketAddr, Box<
 }
 
 // Оповещение в чат в виде "ник;ip:port"; возвращает id отправленного сообщения
-async fn announce(nick_a: &str, public: SocketAddr) -> Result<i64, String> {
+fn announce(nick_a: &str, public: SocketAddr) -> Result<i64, String> {
 	let text = format!("{nick_a};{public}");
-	tokio::task::spawn_blocking(move || -> Result<i64, String> {
-		let mut link = Link::new().map_err(|e| e.to_string())?;
-		link.send(&text).map_err(|e| e.to_string())
-	})
-	.await
-	.map_err(|e| format!("сбой задачи оповещения: {e}"))?
+	let mut link = Link::new().map_err(|e| e.to_string())?;
+	link.send(&text).map_err(|e| e.to_string())
 }
 
 // Читаем id своих прошлых анонсов
@@ -363,119 +405,115 @@ fn write_ann_file(ids: &[i64]) {
 		.collect::<Vec<_>>()
 		.join("\n");
 	if let Err(e) = std::fs::write(ANN_FILE, text) {
-		eprintln!("Не удалось сохранить {ANN_FILE}: {e}");
+		log_err!("Не удалось сохранить {ANN_FILE}: {e}");
 	}
 }
 
 // Удаляем прошлые анонсы по их id; возвращаем те, которые не удалось удалить
-async fn delete_announcements(ids: Vec<i64>) -> Vec<i64> {
+fn delete_announcements(ids: Vec<i64>) -> Vec<i64> {
 	if ids.is_empty() {
 		return Vec::new();
 	}
-	let backup = ids.clone();
-	match tokio::task::spawn_blocking(move || {
-		let mut link = match Link::new() {
-			Ok(link) => link,
-			Err(e) => {
-				println!("Не удалось загрузить hnet.dll — анонсы не удалены: {e}");
-				return ids;
-			}
-		};
-		let mut failed = Vec::new();
-		for id in ids {
-			match link.delete(id) {
-				Ok(()) => {},
-				Err(e) => {
-					println!("Не удалось удалить анонс {id}: {e}");
-					failed.push(id);
-				}
-			}
-		}
-		failed
-	})
-	.await
-	{
-		Ok(failed) => failed,
+	let mut link = match Link::new() {
+		Ok(link) => link,
 		Err(e) => {
-			eprintln!("Сбой задачи удаления анонсов: {e}");
-			backup
+			log!("Не удалось загрузить hnet.dll — анонсы не удалены: {e}");
+			return ids;
+		}
+	};
+	let mut failed = Vec::new();
+	for id in ids {
+		match link.delete(id) {
+			Ok(()) => {},
+			Err(e) => {
+				log!("Не удалось удалить анонс {id}: {e}");
+				failed.push(id);
+			},
 		}
 	}
+	failed
 }
 
 // Раз в 2 секунды ищем в чате сообщение (b) формата "ник;ip:port".
 // Нашли — отправляем адрес в канал и завершаемся
-async fn search_chat(nick_b: String, tx: mpsc::Sender<SocketAddr>) {
+fn search_chat(nick_b: String, tx: std::sync::mpsc::Sender<SocketAddr>) {
 	loop {
-		sleep(SEARCH_INTERVAL).await;
+		thread::sleep(SEARCH_INTERVAL);
 
-		let nick = nick_b.clone();
-		let result = tokio::task::spawn_blocking(move || -> Result<Option<SocketAddr>, String> {
-			let mut link = Link::new().map_err(|e| e.to_string())?;
-			let Some(message) = link.find(&nick).map_err(|e| e.to_string())? else {
-				return Ok(None);
-			};
-			// Формат оповещения: "ник;ip:port"
-			let Some((msg_nick, addr)) = message.split_once(';') else {
-				return Ok(None);
-			};
-			if msg_nick != nick {
-				return Ok(None);
-			}
-			Ok(addr.trim().parse().ok())
-		})
-		.await;
-
-		match result {
-			Ok(Ok(Some(addr))) => {
-				let _ = tx.send(addr).await;
+		match find_in_chat(&nick_b) {
+			Ok(Some(addr)) => {
+				let _ = tx.send(addr);
 				return;
 			},
-			Ok(Ok(None)) => {}, // не нашли — ждём следующую итерацию
-			Ok(Err(e)) => println!("Поиск в чате: {e}"),
-			Err(e) => eprintln!("Сбой задачи поиска: {e}"),
+			Ok(None) => {}, // не нашли — ждём следующую итерацию
+			Err(e) => log!("Поиск в чате: {e}"),
 		}
 	}
+}
+
+// Ищем в чате самое свежее сообщение (b) и разбираем "ник;ip:port"
+fn find_in_chat(nick: &str) -> Result<Option<SocketAddr>, String> {
+	let mut link = Link::new().map_err(|e| e.to_string())?;
+	let Some(message) = link.find(nick).map_err(|e| e.to_string())? else {
+		return Ok(None);
+	};
+	// Формат оповещения: "ник;ip:port"
+	let Some((msg_nick, addr)) = message.split_once(';') else {
+		return Ok(None);
+	};
+	if msg_nick != nick {
+		return Ok(None);
+	}
+	Ok(addr.trim().parse().ok())
 }
 
 // Активная отправка пакетов (b): 10-15 секунд (случайный таймаут).
 // Получили пакет от (b) — соединение установлено
-async fn connect_phase(socket: &Arc<UdpSocket>, b_addr: SocketAddr) -> Result<(), Box<dyn Error>> {
+fn connect_phase(socket: &UdpSocket, b_addr: SocketAddr) -> Result<(), Box<dyn Error>> {
 	let timeout_secs = 10 + (now_millis() % 6); // 10..=15 секунд
-	println!("Установка соединения с {b_addr} (до {timeout_secs} сек активной отправки)");
+	log!("Установка соединения с {b_addr} (до {timeout_secs} сек активной отправки)");
 
+	// Таймаут чтения = период отправки: по истечении шлём пакет заново
+	socket.set_read_timeout(Some(CONNECT_SEND_INTERVAL))?;
 	let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-	let mut interval = interval(CONNECT_SEND_INTERVAL);
 	let mut buf = [0u8; 2048];
+	let mut sent = 0u32;
+	let mut received = 0u32;
 
-	loop {
-		if Instant::now() >= deadline {
-			return Err(format!("соединение с {b_addr} не установлено за {timeout_secs} сек").into());
-		}
-
-		tokio::select! {
-			_ = interval.tick() => {
-				socket.send_to(b"connect", b_addr).await?;
-			},
-			received = socket.recv_from(&mut buf) => {
-				let (_, src) = received?;
+	while Instant::now() < deadline {
+		match socket.recv_from(&mut buf) {
+			Ok((_, src)) => {
+				received += 1;
 				if src == b_addr {
 					// сообщаем противной стороне, что соединение установлено
-					let _ = socket.send_to(b"connected", b_addr).await;
-					println!("Соединение с {b_addr} установлено");
+					socket.send_to(b"connected", b_addr)?;
+					log!("Соединение с {b_addr} установлено");
 					return Ok(());
 				}
 			},
+			// На Windows истечение read-таймаута даёт 10060 (TimedOut),
+			// на Unix — WouldBlock; в обоих случаях пакета от (b) нет —
+			// отправляем свой пакет заново и продолжаем до дедлайна
+			Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+				socket.send_to(b"connect", b_addr)?;
+				sent += 1;
+			},
+			Err(e) => return Err(e.into()),
 		}
 	}
+
+	Err(format!("соединение с {b_addr} не установлено за {timeout_secs} сек (отправлено {sent}, получено {received})").into())
 }
 
-// Установленное соединение: пересылаем пакеты из wintun в (b),
-// следим за ответами (b) и пишем адреса обоих устройств
-async fn established(
-	socket: Arc<UdpSocket>,
-	tun: Arc<AsyncDevice>,
+// Установленное соединение: wintun-поток пересылает пакеты в (b) через
+// общее состояние peer, здесь принимаем пакеты от (b) и записываем их
+// в своё кольцо адаптера, пингуем (b) и пишем адреса обоих устройств
+#[allow(clippy::too_many_arguments)]
+fn established(
+	socket: UdpSocket,
+	peer: &Arc<Mutex<Option<(UdpSocket, SocketAddr)>>>,
 	nick_a: String,
+	tun: WintunDevice,
 	tun_a: Ipv4Addr,
 	public_a: SocketAddr,
 	nick_b: String,
@@ -483,41 +521,61 @@ async fn established(
 	b_addr: SocketAddr,
 ) {
 	let last_recv = Arc::new(AtomicU64::new(now_millis()));
+	let shutdown = Arc::new(AtomicBool::new(false));
+	// фатальная ошибка приёма UDP — сразу рвём соединение
+	let failed = Arc::new(AtomicBool::new(false));
 
-	println!(
+	// размещаем сокет в общем состоянии — wintun-поток начнёт пересылку
+	*peer.lock().unwrap() = Some((socket.try_clone().expect("не удалось скопировать сокет"), b_addr));
+
+	log!(
 		"Соединение установлено!\n  (a) {nick_a}: {tun_a} (публичный {public_a})\n  (b) {nick_b}: {tun_b} (публичный {b_addr})"
 	);
 
-	let mut udp_task = tokio::spawn(udp_receiver(socket.clone(), b_addr, last_recv.clone()));
-	let mut wintun_task = tokio::spawn(wintun_forwarder(tun, socket.clone(), b_addr, tun_b));
-	let status_task = tokio::spawn(status_printer(nick_a, tun_a, public_a, nick_b, tun_b, b_addr));
+	let udp_socket = socket.try_clone().expect("не удалось скопировать сокет");
+	let udp = {
+		let last_recv = last_recv.clone();
+		let shutdown = shutdown.clone();
+		let failed = failed.clone();
+		let tun_for_udp = tun.clone();
+		thread::spawn(move || udp_receiver(udp_socket, tun_for_udp, b_addr, last_recv, shutdown, failed))
+	};
+	let status_shutdown = shutdown.clone();
+	let status = thread::spawn(move || status_printer(nick_a, tun_a, public_a, nick_b, tun_b, b_addr, status_shutdown));
 
-	tokio::select! {
-		_ = watchdog(&socket, b_addr, &last_recv) => {
-			println!("Нет ответа от (b) более {} секунд — переподключение", RECONNECT_AFTER_MS / 1000);
-		},
-		r = &mut udp_task => {
-			eprintln!("Приём UDP завершился: {r:?}");
-		},
-		r = &mut wintun_task => {
-			eprintln!("Чтение wintun завершилось: {r:?}");
-		},
+	// Сторож: если от (b) нет сообщений больше 10 секунд — пингуем его
+	// каждую секунду; если больше 15 секунд — переподключаемся
+	loop {
+		thread::sleep(Duration::from_secs(1));
+
+		if failed.load(Ordering::Relaxed) {
+			break;
+		}
+		let elapsed = now_millis().saturating_sub(last_recv.load(Ordering::Relaxed));
+		if elapsed > RECONNECT_AFTER_MS {
+			log!("Нет ответа от (b) более {} секунд — переподключение", RECONNECT_AFTER_MS / 1000);
+			break;
+		}
+		if elapsed > PING_AFTER_MS && socket.send_to(b"ping", b_addr).is_err() {
+			break;
+		}
 	}
 
-	udp_task.abort();
-	wintun_task.abort();
-	status_task.abort();
+	stop(&shutdown, udp);
+	stop(&shutdown, status);
+	// больше не пересылаем — wintun-поток вернётся в ожидание
+	*peer.lock().unwrap() = None;
 }
 
-// Пересылаем пакеты из wintun в (b), если IP в заголовке пакета
-// совпадает с адресом (b)
-async fn wintun_forwarder(tun: Arc<AsyncDevice>, socket: Arc<UdpSocket>, b_addr: SocketAddr, tun_b: Ipv4Addr) {
+// Поток всей программы: читаем wintun и пересылаем в (b) пакеты,
+// у которых IP назначения совпадает с адресом (b)
+fn wintun_forwarder(tun: WintunDevice, peer: Arc<Mutex<Option<(UdpSocket, SocketAddr)>>>, tun_b: Ipv4Addr) {
 	let mut buf = [0u8; 65535];
 	loop {
-		let n = match tun.recv(&mut buf).await {
+		let n = match tun.recv(&mut buf) {
 			Ok(n) => n,
 			Err(e) => {
-				eprintln!("Ошибка чтения wintun: {e}");
+				log_err!("Ошибка чтения wintun: {e}");
 				return;
 			},
 		};
@@ -532,66 +590,104 @@ async fn wintun_forwarder(tun: Arc<AsyncDevice>, socket: Arc<UdpSocket>, b_addr:
 			continue;
 		}
 
-		if let Err(e) = socket.send_to(&buf[..n], b_addr).await {
-			eprintln!("Ошибка отправки пакета на {b_addr}: {e}");
-			return;
+		// пересылаем только пока установлено соединение
+		let Ok(peer) = peer.lock() else { continue };
+		if let Some((socket, b_addr)) = &*peer {
+			if let Err(e) = socket.send_to(&buf[..n], *b_addr) {
+				log_err!("Ошибка отправки пакета на {b_addr}: {e}");
+			}
 		}
 	}
 }
 
 // Принимаем UDP-пакеты от (b); любой пакет от (b) — это активность.
-// На пинг отвечаем понгом
-async fn udp_receiver(socket: Arc<UdpSocket>, b_addr: SocketAddr, last_recv: Arc<AtomicU64>) {
-	let mut buf = [0u8; 2048];
+// Принимаем UDP-пакеты от (b); любой пакет от (b) — это активность.
+// IP-пакеты записываем обратно в кольцо адаптера, на пинг отвечаем понгом
+fn udp_receiver(
+	socket: UdpSocket,
+	tun: WintunDevice,
+	b_addr: SocketAddr,
+	last_recv: Arc<AtomicU64>,
+	shutdown: Arc<AtomicBool>,
+	failed: Arc<AtomicBool>,
+) {
+	socket.set_read_timeout(Some(Duration::from_secs(1))).ok();
+	let mut buf = [0u8; 65535];
 	loop {
-		let (n, src) = match socket.recv_from(&mut buf).await {
-			Ok(v) => v,
+		if shutdown.load(Ordering::Relaxed) {
+			return;
+		}
+		match socket.recv_from(&mut buf) {
+			Ok((n, src)) => {
+				if src != b_addr {
+					continue;
+				}
+				last_recv.store(now_millis(), Ordering::Relaxed);
+				// IP-пакет: версия 4 в старших битах первого байта.
+				// Служебные пакеты ("ping"/"pong"/"connect") начинаются
+				// с букв латиницы, их старший полубайт 6-7 — не путаем
+				if n >= 1 && (buf[0] >> 4) == 4 {
+					if let Err(e) = tun.send(&buf[..n]) {
+						log_err!("Ошибка записи пакета в wintun: {e}");
+					}
+				} else if &buf[..n] == b"ping" {
+					let _ = socket.send_to(b"pong", b_addr);
+				}
+			},
+			// истечение таймаута чтения — просто проверяем флаг остановки
+			// (на Windows это 10060/TimedOut, на Unix — WouldBlock)
+			Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {},
 			Err(e) => {
-				eprintln!("Ошибка приёма UDP: {e}");
+				log_err!("Ошибка приёма UDP: {e}");
+				failed.store(true, Ordering::Relaxed);
 				return;
 			},
-		};
-		if src != b_addr {
-			continue;
-		}
-		last_recv.store(now_millis(), Ordering::Relaxed);
-		if &buf[..n] == b"ping" {
-			let _ = socket.send_to(b"pong", b_addr).await;
-		}
-	}
-}
-
-// Сторож соединения: если от (b) нет сообщений больше 10 секунд —
-// пингуем его каждую секунду; если больше 15 секунд — возвращаемся
-// (это означает переподключение)
-async fn watchdog(socket: &Arc<UdpSocket>, b_addr: SocketAddr, last_recv: &AtomicU64) {
-	loop {
-		sleep(Duration::from_secs(1)).await;
-
-		let elapsed = now_millis().saturating_sub(last_recv.load(Ordering::Relaxed));
-		if elapsed > RECONNECT_AFTER_MS {
-			return;
-		}
-		if elapsed > PING_AFTER_MS && socket.send_to(b"ping", b_addr).await.is_err() {
-			return;
 		}
 	}
 }
 
 // Во время установленного соединения пишем свой адрес (a)
 // и адрес подключенного устройства (b)
-async fn status_printer(
+fn status_printer(
 	nick_a: String,
 	tun_a: Ipv4Addr,
 	public_a: SocketAddr,
 	nick_b: String,
 	tun_b: Ipv4Addr,
 	b_addr: SocketAddr,
+	shutdown: Arc<AtomicBool>,
 ) {
 	loop {
-		sleep(STATUS_INTERVAL).await;
-		println!(
+		// спим по секундам, чтобы быстрее реагировать на остановку
+		for _ in 0..STATUS_INTERVAL.as_secs() {
+			thread::sleep(Duration::from_secs(1));
+			if shutdown.load(Ordering::Relaxed) {
+				return;
+			}
+		}
+		log!(
 			"[соединение] (a) {nick_a} {tun_a} публ. {public_a}  <->  (b) {nick_b} {tun_b} публ. {b_addr}"
 		);
 	}
+}
+
+// Раз в 10 секунд шлём UDP-пакет в интернет (тот же сокет — тот же порт),
+// чтобы NAT не менял наш публичный порт
+fn spawn_keepalive(socket: UdpSocket, shutdown: Arc<AtomicBool>) -> JoinHandle<()> {
+	thread::spawn(move || {
+		let mut tick = 0u32;
+		loop {
+			thread::sleep(Duration::from_secs(1));
+			if shutdown.load(Ordering::Relaxed) {
+				return;
+			}
+			tick += 1;
+			if tick == KEEPALIVE_INTERVAL.as_secs() as u32 {
+				tick = 0;
+				if socket.send_to(b"keepalive", KEEPALIVE_TARGET).is_err() {
+					return;
+				}
+			}
+		}
+	})
 }
