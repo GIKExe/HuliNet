@@ -5,7 +5,7 @@ mod wintun;
 use std::error::Error;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,42 @@ struct WinSystemTime {
 #[link(name = "Kernel32")]
 unsafe extern "system" {
 	fn GetLocalTime(time: *mut WinSystemTime);
+	fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+	fn GetStdHandle(handle: u32) -> *mut std::ffi::c_void;
+	fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+	fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+}
+
+// Флаг корректного завершения: ставится обработчиком Ctrl+C,
+// все фоновые потоки проверяют его и останавливаются
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+// Консольный обработчик: Ctrl+C / Ctrl+Break / закрытие окна.
+// Возвращаем 1 — «обработали», процесс не убивается аварийно
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+	SHUTDOWN.store(true, Ordering::Relaxed);
+	1
+}
+
+// Включаем VT-обработку в терминале: без неё escape-последовательности
+// перезаписи панели будут видны как мусор
+fn enable_ansi() {
+	const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+	unsafe {
+		let stdout = GetStdHandle((-11i32) as u32); // STD_OUTPUT_HANDLE
+		let mut mode = 0u32;
+		if GetConsoleMode(stdout, &mut mode) != 0 {
+			SetConsoleMode(stdout, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+		}
+	}
+}
+
+// Обработчик Ctrl+C ставим после ввода никей: на этапе ввода
+// обычное завершение процесса — так и нужно
+fn install_ctrl_handler() {
+	unsafe {
+		SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+	}
 }
 
 // Метка времени «ЧЧ:ММ:СС.ммм» — префикс каждой строки лога
@@ -41,17 +77,42 @@ fn timestamp() -> String {
 	format!("{:02}:{:02}:{:02}.{:03}", time.hour, time.minute, time.second, time.millis)
 }
 
-// Весь вывод лога печатаем с меткой времени
+// Весь вывод лога печатаем с меткой времени и дублируем в файл
 macro_rules! log {
-	($($arg:tt)*) => {
-		println!("[{}] {}", timestamp(), format!($($arg)*))
-	};
+	($($arg:tt)*) => {{
+		let line = format!("[{}] {}", timestamp(), format!($($arg)*));
+		println!("{line}");
+		log_file(&line);
+	}};
 }
 
 macro_rules! log_err {
-	($($arg:tt)*) => {
-		eprintln!("[{}] {}", timestamp(), format!($($arg)*))
-	};
+	($($arg:tt)*) => {{
+		let line = format!("[{}] {}", timestamp(), format!($($arg)*));
+		eprintln!("{line}");
+		log_file(&line);
+	}};
+}
+
+const LOG_FILE: &str = "hnet.log";
+static LOG_HANDLE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+// Открываем файл лога (дописываем в конец)
+fn init_log_file() {
+	match std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
+		Ok(file) => {
+			let _ = LOG_HANDLE.set(Mutex::new(file));
+		},
+		Err(e) => eprintln!("Не удалось открыть {LOG_FILE}: {e}"),
+	}
+}
+
+// Пишем строку в файл лога; ошибки записи игнорируем — консоль важнее
+fn log_file(line: &str) {
+	let Some(log) = LOG_HANDLE.get() else { return };
+	if let Ok(mut file) = log.lock() {
+		let _ = writeln!(file, "{line}");
+	}
 }
 
 const NICK_FILE: &str = "nick.txt";
@@ -73,19 +134,30 @@ const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 // Активная отправка пакетов при попытке подключения
 const CONNECT_SEND_INTERVAL: Duration = Duration::from_millis(500);
 
-// Если от (b) нет сообщений больше 10 секунд — пингуем его каждую секунду,
-// а если больше 15 секунд — переподключаем соединение
-const PING_AFTER_MS: u64 = 10_000;
+// Если от (b) нет сообщений больше 15 секунд — переподключаем соединение
 const RECONNECT_AFTER_MS: u64 = 15_000;
 
-// Периодичность вывода адресов во время установленного соединения
-const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+// Регулярный пинг (b) — для измерения задержки
+const PING_INTERVAL: Duration = Duration::from_secs(2);
+
+// Периодичность обновления панели адресов в терминале
+const STATUS_INTERVAL: Duration = Duration::from_secs(3);
+
+// Задержка считается устаревшей, если последний ответ был давно
+const RTT_STALE_MS: u64 = 5_000;
+
+// Значение «задержки нет» в атомарном счётчике
+const RTT_NONE: u64 = u64::MAX;
 
 fn main() {
+	init_log_file();
+	enable_ansi();
 	match run() {
-		Ok(()) => {},
+		Ok(()) => log!("Завершение работы"),
 		Err(e) => log_err!("Ошибка: {e}"),
 	}
+	// при любом завершении убираем свои анонсы из чата
+	cleanup_announcements();
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -107,6 +179,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 	// 2) Ник (b) — спрашиваем при каждом запуске
 	let nick_b = prompt_nick("Введите ник (b) пользователя, к которому подключаемся — от 4 до 16 символов: ");
 
+	// дальше начинаются анонсы и фоновые потоки — ставим обработчик Ctrl+C
+	install_ctrl_handler();
+
 	let tun_a = tun_ip(&nick_a);
 	let tun_b = tun_ip(&nick_b);
 	log!("Адрес адаптера (a): {tun_a}/{TUN_PREFIX}");
@@ -124,6 +199,11 @@ fn run() -> Result<(), Box<dyn Error>> {
 	thread::spawn(move || wintun_forwarder(tun_for_forwarder, peer_for_tun, tun_b));
 
 	loop {
+		// корректное завершение по Ctrl+C
+		if SHUTDOWN.load(Ordering::Relaxed) {
+			return Ok(());
+		}
+
 		// На каждую попытку подключения — новый сокет
 		let socket = UdpSocket::bind("0.0.0.0:0")?;
 		log!("UDP-сокет: {}", socket.local_addr()?);
@@ -162,6 +242,10 @@ fn run() -> Result<(), Box<dyn Error>> {
 			Ok(addr) => addr,
 			Err(_) => {
 				stop(&keepalive_shutdown, keepalive);
+				// при Ctrl+C поиск прерван штатно, а не ошибкой
+				if SHUTDOWN.load(Ordering::Relaxed) {
+					return Ok(());
+				}
 				return Err("поиск (b) прерван".into());
 			},
 		};
@@ -170,15 +254,21 @@ fn run() -> Result<(), Box<dyn Error>> {
 		// Пытаемся подключиться: активная отправка пакетов 10-15 секунд.
 		// Не получилось — пересоздаём сокет и повторяем процедуру
 		if let Err(e) = connect_phase(&socket, b_addr) {
-			log!("{e} — пересоздаём сокет и повторяем процедуру");
 			stop(&keepalive_shutdown, keepalive);
+			if SHUTDOWN.load(Ordering::Relaxed) {
+				return Ok(());
+			}
+			log!("{e} — пересоздаём сокет и повторяем процедуру");
 			continue;
 		}
 
 		// Соединение установлено
-		established(socket, &peer, nick_a.clone(), tun.clone(), tun_a, public, nick_b.clone(), tun_b, b_addr);
-		log!("Переподключение...");
+		established(socket, &peer, nick_a.clone(), tun.clone(), tun_a, nick_b.clone(), tun_b, b_addr);
 		stop(&keepalive_shutdown, keepalive);
+		if SHUTDOWN.load(Ordering::Relaxed) {
+			return Ok(());
+		}
+		log!("Переподключение...");
 	}
 }
 
@@ -434,10 +524,25 @@ fn delete_announcements(ids: Vec<i64>) -> Vec<i64> {
 	failed
 }
 
+// При завершении работы удаляем свои анонсы из чата,
+// чтобы противная сторона не пыталась подключаться к мёртвому адресу
+fn cleanup_announcements() {
+	let ids = read_ann_file();
+	if ids.is_empty() {
+		return;
+	}
+	log!("Удаляем анонсы из чата");
+	let failed = delete_announcements(ids);
+	write_ann_file(&failed);
+}
+
 // Раз в 2 секунды ищем в чате сообщение (b) формата "ник;ip:port".
 // Нашли — отправляем адрес в канал и завершаемся
 fn search_chat(nick_b: String, tx: std::sync::mpsc::Sender<SocketAddr>) {
 	loop {
+		if SHUTDOWN.load(Ordering::Relaxed) {
+			return;
+		}
 		thread::sleep(SEARCH_INTERVAL);
 
 		match find_in_chat(&nick_b) {
@@ -481,6 +586,9 @@ fn connect_phase(socket: &UdpSocket, b_addr: SocketAddr) -> Result<(), Box<dyn E
 	let mut received = 0u32;
 
 	while Instant::now() < deadline {
+		if SHUTDOWN.load(Ordering::Relaxed) {
+			return Err("завершение работы прервало подключение".into());
+		}
 		match socket.recv_from(&mut buf) {
 			Ok((_, src)) => {
 				received += 1;
@@ -507,7 +615,8 @@ fn connect_phase(socket: &UdpSocket, b_addr: SocketAddr) -> Result<(), Box<dyn E
 
 // Установленное соединение: wintun-поток пересылает пакеты в (b) через
 // общее состояние peer, здесь принимаем пакеты от (b) и записываем их
-// в своё кольцо адаптера, пингуем (b) и пишем адреса обоих устройств
+// в своё кольцо адаптера, регулярно пингуем (b) для измерения задержки
+// и обновляем панель адресов в терминале
 #[allow(clippy::too_many_arguments)]
 fn established(
 	socket: UdpSocket,
@@ -515,7 +624,6 @@ fn established(
 	nick_a: String,
 	tun: WintunDevice,
 	tun_a: Ipv4Addr,
-	public_a: SocketAddr,
 	nick_b: String,
 	tun_b: Ipv4Addr,
 	b_addr: SocketAddr,
@@ -524,39 +632,52 @@ fn established(
 	let shutdown = Arc::new(AtomicBool::new(false));
 	// фатальная ошибка приёма UDP — сразу рвём соединение
 	let failed = Arc::new(AtomicBool::new(false));
+	// задержка в мс (RTT_NONE — ещё не измерена) и момент последнего ответа
+	let rtt = Arc::new(AtomicU64::new(RTT_NONE));
+	let last_pong = Arc::new(AtomicU64::new(now_millis()));
+	// последний отправленный пинг: (номер, момент отправки) — для расчёта RTT
+	let ping_sent: Arc<Mutex<(u64, Instant)>> = Arc::new(Mutex::new((0, Instant::now())));
 
 	// размещаем сокет в общем состоянии — wintun-поток начнёт пересылку
 	*peer.lock().unwrap() = Some((socket.try_clone().expect("не удалось скопировать сокет"), b_addr));
-
-	log!(
-		"Соединение установлено!\n  (a) {nick_a}: {tun_a} (публичный {public_a})\n  (b) {nick_b}: {tun_b} (публичный {b_addr})"
-	);
 
 	let udp_socket = socket.try_clone().expect("не удалось скопировать сокет");
 	let udp = {
 		let last_recv = last_recv.clone();
 		let shutdown = shutdown.clone();
 		let failed = failed.clone();
+		let rtt = rtt.clone();
+		let last_pong = last_pong.clone();
+		let ping_sent = ping_sent.clone();
 		let tun_for_udp = tun.clone();
-		thread::spawn(move || udp_receiver(udp_socket, tun_for_udp, b_addr, last_recv, shutdown, failed))
+		thread::spawn(move || udp_receiver(udp_socket, tun_for_udp, b_addr, last_recv, shutdown, failed, rtt, last_pong, ping_sent))
 	};
 	let status_shutdown = shutdown.clone();
-	let status = thread::spawn(move || status_printer(nick_a, tun_a, public_a, nick_b, tun_b, b_addr, status_shutdown));
+	let status = thread::spawn(move || status_printer(nick_a, tun_a, nick_b, tun_b, rtt, last_pong, status_shutdown));
 
-	// Сторож: если от (b) нет сообщений больше 10 секунд — пингуем его
-	// каждую секунду; если больше 15 секунд — переподключаемся
+	// Сторож и пинг: каждые PING_INTERVAL шлём (b) пинг с номером —
+	// по эху считаем задержку; если от (b) нет сообщений больше
+	// RECONNECT_AFTER_MS — переподключаемся
+	let mut seq = 0u64;
 	loop {
-		thread::sleep(Duration::from_secs(1));
+		thread::sleep(PING_INTERVAL);
 
-		if failed.load(Ordering::Relaxed) {
+		if failed.load(Ordering::Relaxed) || SHUTDOWN.load(Ordering::Relaxed) {
 			break;
 		}
+
+		seq += 1;
+		*ping_sent.lock().unwrap() = (seq, Instant::now());
+		let mut ping = [0u8; 12];
+		ping[..4].copy_from_slice(b"ping");
+		ping[4..].copy_from_slice(&seq.to_le_bytes());
+		if socket.send_to(&ping, b_addr).is_err() {
+			break;
+		}
+
 		let elapsed = now_millis().saturating_sub(last_recv.load(Ordering::Relaxed));
 		if elapsed > RECONNECT_AFTER_MS {
 			log!("Нет ответа от (b) более {} секунд — переподключение", RECONNECT_AFTER_MS / 1000);
-			break;
-		}
-		if elapsed > PING_AFTER_MS && socket.send_to(b"ping", b_addr).is_err() {
 			break;
 		}
 	}
@@ -601,8 +722,9 @@ fn wintun_forwarder(tun: WintunDevice, peer: Arc<Mutex<Option<(UdpSocket, Socket
 }
 
 // Принимаем UDP-пакеты от (b); любой пакет от (b) — это активность.
-// Принимаем UDP-пакеты от (b); любой пакет от (b) — это активность.
-// IP-пакеты записываем обратно в кольцо адаптера, на пинг отвечаем понгом
+// IP-пакеты записываем обратно в кольцо адаптера, на пинг отвечаем
+// эхом с тем же номером и считаем задержку
+#[allow(clippy::too_many_arguments)]
 fn udp_receiver(
 	socket: UdpSocket,
 	tun: WintunDevice,
@@ -610,11 +732,14 @@ fn udp_receiver(
 	last_recv: Arc<AtomicU64>,
 	shutdown: Arc<AtomicBool>,
 	failed: Arc<AtomicBool>,
+	rtt: Arc<AtomicU64>,
+	last_pong: Arc<AtomicU64>,
+	ping_sent: Arc<Mutex<(u64, Instant)>>,
 ) {
 	socket.set_read_timeout(Some(Duration::from_secs(1))).ok();
 	let mut buf = [0u8; 65535];
 	loop {
-		if shutdown.load(Ordering::Relaxed) {
+		if shutdown.load(Ordering::Relaxed) || SHUTDOWN.load(Ordering::Relaxed) {
 			return;
 		}
 		match socket.recv_from(&mut buf) {
@@ -624,14 +749,24 @@ fn udp_receiver(
 				}
 				last_recv.store(now_millis(), Ordering::Relaxed);
 				// IP-пакет: версия 4 в старших битах первого байта.
-				// Служебные пакеты ("ping"/"pong"/"connect") начинаются
-				// с букв латиницы, их старший полубайт 6-7 — не путаем
+				// Служебный пинг начинается с «ping», его полубайт 7 — не путаем
 				if n >= 1 && (buf[0] >> 4) == 4 {
 					if let Err(e) = tun.send(&buf[..n]) {
 						log_err!("Ошибка записи пакета в wintun: {e}");
 					}
-				} else if &buf[..n] == b"ping" {
-					let _ = socket.send_to(b"pong", b_addr);
+				} else if n >= 12 && buf.starts_with(b"ping") {
+					// эхо нашего пинга: если номер совпадает с последним
+					// отправленным — засчитываем задержку
+					let mut seq_bytes = [0u8; 8];
+					seq_bytes.copy_from_slice(&buf[4..12]);
+					let seq = u64::from_le_bytes(seq_bytes);
+					{
+						let sent = ping_sent.lock().unwrap();
+						if sent.0 == seq {
+							rtt.store(sent.1.elapsed().as_millis() as u64, Ordering::Relaxed);
+						}
+					}
+					last_pong.store(now_millis(), Ordering::Relaxed);
 				}
 			},
 			// истечение таймаута чтения — просто проверяем флаг остановки
@@ -646,28 +781,39 @@ fn udp_receiver(
 	}
 }
 
-// Во время установленного соединения пишем свой адрес (a)
-// и адрес подключенного устройства (b)
+// Во время установленного соединения обновляем панель: свои адреса и
+// задержку. Экран полностью перезаписывается раз в STATUS_INTERVAL —
+// в терминале не накапливается лишний вывод
 fn status_printer(
 	nick_a: String,
 	tun_a: Ipv4Addr,
-	public_a: SocketAddr,
 	nick_b: String,
 	tun_b: Ipv4Addr,
-	b_addr: SocketAddr,
+	rtt: Arc<AtomicU64>,
+	last_pong: Arc<AtomicU64>,
 	shutdown: Arc<AtomicBool>,
 ) {
+	let ticks = STATUS_INTERVAL.as_secs();
 	loop {
+		let rtt_value = rtt.load(Ordering::Relaxed);
+		let stale = now_millis().saturating_sub(last_pong.load(Ordering::Relaxed)) > RTT_STALE_MS;
+		let rtt_text = if rtt_value == RTT_NONE || stale {
+			"нет ответа".to_string()
+		} else {
+			format!("{rtt_value} ms")
+		};
+
+		// \x1b[2J — очистить экран, \x1b[H — курсор в начало
+		print!("\x1b[2J\x1b[H{nick_a} ( me ): {tun_a}\n{nick_b} (ping): {tun_b}  {rtt_text}\n");
+		let _ = std::io::stdout().flush();
+
 		// спим по секундам, чтобы быстрее реагировать на остановку
-		for _ in 0..STATUS_INTERVAL.as_secs() {
+		for _ in 0..ticks {
 			thread::sleep(Duration::from_secs(1));
-			if shutdown.load(Ordering::Relaxed) {
+			if shutdown.load(Ordering::Relaxed) || SHUTDOWN.load(Ordering::Relaxed) {
 				return;
 			}
 		}
-		log!(
-			"[соединение] (a) {nick_a} {tun_a} публ. {public_a}  <->  (b) {nick_b} {tun_b} публ. {b_addr}"
-		);
 	}
 }
 
