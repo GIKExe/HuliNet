@@ -35,7 +35,11 @@ pub extern "C" fn hnet_send(text: *const c_char, buf: *mut c_char, len: i32) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn hnet_find(text: *const c_char, buf: *mut c_char, len: i32) -> i32 {
 	match find(read_text(text).as_str()) {
-		Ok(v) => v,
+		Ok(Some(message)) => {
+			write_text(&message, buf, len);
+			1
+		}
+		Ok(None) => 0,
 		Err(e) => {
 			write_text(e.to_string().as_str(), buf, len); 
 			-1
@@ -114,8 +118,53 @@ fn send(text: &str) -> Result<i64, Box<dyn Error>> {
 	Ok(json.get("response").and_then(|v| v.as_i64()).unwrap_or_default())
 }
 
-fn find(text: &str) -> Result<i32, Box<dyn Error>> {
-	Ok(0)
+fn find(text: &str) -> Result<Option<String>, Box<dyn Error>> {
+	let body = [
+		("peer_id", CHAT_PEER_ID.to_string()),
+		("count", "200".to_string()),
+		("extended", "1".to_string()),
+		("access_token", token()?.to_string()),
+		("v", "5.199".to_string()),
+		("random_id", random().to_string()),
+	]
+	.iter()
+	.map(|(key, value)| format!("{}={}", urlencoding::encode(key), urlencoding::encode(value)))
+	.collect::<Vec<_>>()
+	.join("&");
+
+	let response = minreq::post("https://api.vk.com/method/messages.getHistory")
+		.with_header("Content-Type", "application/x-www-form-urlencoded")
+		.with_body(body)
+		.with_timeout(10)
+		.send()?;
+
+	if response.status_code != 200 {
+		return Err(format!("VK API вернул HTTP {}", response.status_code).into());
+	}
+
+	let raw = response.as_str()?;
+	let json: serde_json::Value = serde_json::from_str(raw)?;
+
+	if let Some(error) = json.get("error") {
+		let code = error.get("error_code").and_then(|v| v.as_i64()).unwrap_or_default();
+		let msg = error.get("error_msg").and_then(|v| v.as_str()).unwrap_or("неизвестная ошибка");
+		return Err(format!("ошибка VK (код {code}): {msg}").into());
+	}
+
+	let messages = json.get("response")
+		.and_then(|response| response.get("items"))
+		.and_then(|messages| messages.as_array())
+		.ok_or_else(|| format!("некорректный ответ VK API: {}", &raw[..raw.len().min(500)]))?;
+
+	// история возвращается от новых к старым — берём первое подходящее
+	for message in messages {
+		let message_text = message.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+		if message_text.starts_with(text) {
+			return Ok(Some(message_text.to_string()));
+		}
+	}
+
+	Ok(None)
 }
 
 fn delete(id: i64) -> Result<i32, Box<dyn Error>> {
