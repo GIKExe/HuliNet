@@ -1,4 +1,4 @@
-use std::{error::Error, ffi::{CStr, CString, c_char}, str::FromStr};
+use std::{error::Error, ffi::{CString, c_char}};
 
 use libloading::Library;
 
@@ -7,6 +7,8 @@ use crate::utils::sym;
 const LIB_PATH: &str = "hnet.dll";
 const BUFFER_SIZE: usize = 512;
 
+// поле lib удерживает загруженную DLL
+#[allow(dead_code)]
 struct LinkABI {
 	lib: Library,
 	send: unsafe extern "C" fn(text: *const c_char, buf: *mut c_char, len: i32) -> i64,
@@ -47,7 +49,7 @@ impl Link {
 			(self.abi.send)(text.as_ptr(), self.buf.as_mut_ptr(), BUFFER_SIZE as i32)
 		};
 		if result < 0 {
-			return Err(self.read_error().into());
+			return Err(self.read_buf().into());
 		}
 		Ok(result)
 	}
@@ -57,12 +59,24 @@ impl Link {
 			(self.abi.delete)(id, self.buf.as_mut_ptr(), BUFFER_SIZE as i32)
 		};
 		if result < 0 {
-			return Err(self.read_error().into());
+			return Err(self.read_buf().into());
 		}
 		Ok(())
 	}
 
-	fn read_error(&self) -> String {
+	pub fn find(&mut self, text: &str) -> Result<Option<String>, Box<dyn Error>> {
+		let text = CString::new(text)?;
+		let result = unsafe {
+			(self.abi.find)(text.as_ptr(), self.buf.as_mut_ptr(), BUFFER_SIZE as i32)
+		};
+		match result {
+			-1 => Err(self.read_buf().into()),
+			1 => Ok(Some(self.read_buf().into())),
+			_ => Ok(None)
+		}
+	}
+
+	fn read_buf(&self) -> String {
 		let bytes = self.buf
 			.into_iter()
 			.take_while(|&b| b != 0)

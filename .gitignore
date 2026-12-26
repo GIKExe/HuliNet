@@ -1,4 +1,5 @@
 */target/*
+/dist/
 
 *.exe
 *.so
@@ -6,3 +7,5 @@
 *.bin
 
 *.token
+nick.txt
+ann.txt

@@ -1,8 +1,6 @@
 use std::{error::Error, ffi::{CStr, c_char}, ptr, sync::OnceLock, time::{SystemTime, UNIX_EPOCH}};
 
 
-#[allow(dead_code)] // пригодится для hnet_find / hnet_delete
-const GROUP_ID: u64 = 244234561;
 const CHAT_PEER_ID: i64 = 2000000001;
 const TOKEN_FILE: &str = "vk.token";
 
