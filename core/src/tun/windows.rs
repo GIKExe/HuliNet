@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use crate::utils::sym;
+use crate::utils::{near_exe, sym};
 
 const DLL_PATH: &str = "wintun.dll";
 // ёмкость кольца: степень двойки от 128 КиБ до 64 МиБ
@@ -205,7 +205,7 @@ impl Device {
 	// Открывает существующий адаптер или создаёт новый,
 	// назначает IPv4-адрес и запускает сессию
 	pub fn new(name: &str, ipv4: Ipv4Addr, prefix: u8) -> Result<Self, String> {
-		let lib = unsafe { Library::new(DLL_PATH) }
+		let lib = unsafe { Library::new(near_exe(DLL_PATH)) }
 			.map_err(|e| format!("не удалось загрузить {DLL_PATH}: {e}"))?;
 		let abi = WintunAbi {
 			open_adapter: sym(&lib, "WintunOpenAdapter")?,

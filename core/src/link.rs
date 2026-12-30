@@ -2,9 +2,12 @@ use std::{error::Error, ffi::{CString, c_char}};
 
 use libloading::Library;
 
-use crate::utils::sym;
+use crate::utils::{near_exe, sym};
 
+#[cfg(windows)]
 const LIB_PATH: &str = "hnet.dll";
+#[cfg(unix)]
+const LIB_PATH: &str = "libhnet.so";
 const BUFFER_SIZE: usize = 512;
 
 // поле lib удерживает загруженную DLL
@@ -17,7 +20,7 @@ struct LinkABI {
 }
 
 impl LinkABI {
-	fn load(path: &str) -> Result<Self, Box<dyn Error>> {
+	fn load(path: &std::path::Path) -> Result<Self, Box<dyn Error>> {
 		let Ok(lib) = (unsafe {Library::new(path)}) else {
 			return Err(format!("Библиотека {LIB_PATH} не найдена").into());
 		};
@@ -38,7 +41,7 @@ pub struct Link {
 
 impl Link {
 	pub fn new() -> Result<Self, Box<dyn Error>> {
-		let abi = LinkABI::load(LIB_PATH)?;
+		let abi = LinkABI::load(&near_exe(LIB_PATH))?;
 		Ok(Self { abi, buf: [0; BUFFER_SIZE] })
 	}
 
@@ -55,6 +58,8 @@ impl Link {
 	}
 
 	pub fn delete(&mut self, id: i64) -> Result<(), Box<dyn Error>> {
+		// обнуляем: если DLL вернёт ошибку без текста, не прочтём старый
+		self.buf[0] = 0;
 		let result = unsafe {
 			(self.abi.delete)(id, self.buf.as_mut_ptr(), BUFFER_SIZE as i32)
 		};
@@ -66,6 +71,7 @@ impl Link {
 
 	pub fn find(&mut self, text: &str) -> Result<Option<String>, Box<dyn Error>> {
 		let text = CString::new(text)?;
+		self.buf[0] = 0;
 		let result = unsafe {
 			(self.abi.find)(text.as_ptr(), self.buf.as_mut_ptr(), BUFFER_SIZE as i32)
 		};

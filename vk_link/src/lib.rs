@@ -3,13 +3,24 @@ use std::{error::Error, ffi::{CStr, c_char}, ptr, sync::OnceLock, time::{SystemT
 
 const CHAT_PEER_ID: i64 = 2000000001;
 const TOKEN_FILE: &str = "vk.token";
+// Анонсы старше этого возраста не считаем: подключаться к
+// устаревшему адресу бесполезно
+const MAX_ANN_AGE_SECS: i64 = 5 * 60;
 
 // Токен читается из файла один раз и кэшируется на всё время работы библиотеки
 static TOKEN: OnceLock<Result<String, String>> = OnceLock::new();
 
+// Токен ищем рядом с hnet.exe: запуск из другого каталога не ломает поиск
+fn token_path() -> std::path::PathBuf {
+	std::env::current_exe()
+		.ok()
+		.and_then(|exe| exe.parent().map(|dir| dir.join(TOKEN_FILE)))
+		.unwrap_or_else(|| std::path::PathBuf::from(TOKEN_FILE))
+}
+
 fn token() -> Result<&'static str, Box<dyn Error>> {
 	TOKEN.get_or_init(|| {
-		std::fs::read_to_string(TOKEN_FILE)
+		std::fs::read_to_string(token_path())
 			.map(|text| text.trim().to_string())
 			.map_err(|e| format!("не удалось прочитать {TOKEN_FILE}: {e}"))
 	})
@@ -152,10 +163,25 @@ fn find(text: &str) -> Result<Option<String>, Box<dyn Error>> {
 	let messages = json.get("response")
 		.and_then(|response| response.get("items"))
 		.and_then(|messages| messages.as_array())
-		.ok_or_else(|| format!("некорректный ответ VK API: {}", &raw[..raw.len().min(500)]))?;
+		.ok_or_else(|| {
+			// режем по границе символа: срез посреди UTF-8 — паника,
+			// а паника через FFI убьёт весь процесс
+			let end = raw.floor_char_boundary(raw.len().min(500));
+			format!("некорректный ответ VK API: {}", &raw[..end])
+		})?;
 
-	// история возвращается от новых к старым — берём первое подходящее
+	let now = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map(|d| d.as_secs() as i64)
+		.unwrap_or(0);
+
+	// история возвращается от новых к старым — берём первое подходящее,
+	// отбрасывая сообщения старше пяти минут
 	for message in messages {
+		let date = message.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
+		if now - date > MAX_ANN_AGE_SECS {
+			continue;
+		}
 		let message_text = message.get("text").and_then(|v| v.as_str()).unwrap_or_default();
 		if message_text.starts_with(text) {
 			return Ok(Some(message_text.to_string()));
